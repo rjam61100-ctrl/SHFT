@@ -1,0 +1,65 @@
+#version 460
+#include "common_bda.glsl"
+
+// #6 Kernel_SwiGLU_Fwd/Bwd: SwiGLU activation + optional Fixed-Cap Top-k token mask
+// mode 0 (Fwd): out = mask[t] ? (silu(gate) * up) : 0
+// mode 1 (Bwd): dgate, dup from dout (= out_ptr), gate, up (zeroed if masked out)
+// Dispatch: (ceil((T * I) / 256), 1, 1)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t gate_ptr;
+    uint64_t up_ptr;
+    uint64_t out_ptr;
+    uint64_t dgate_ptr;
+    uint64_t dup_ptr;
+    uint64_t mask_ptr;
+    uint T;
+    uint I;
+    uint mode;
+    uint pad0;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.T * pc.I;
+    if (idx >= total) return;
+
+    uint t = idx / pc.I;
+    bool active_tok = true;
+    if (pc.mask_ptr != 0ul) {
+        active_tok = (U32Buf(pc.mask_ptr).v[t] != 0u);
+    }
+
+    FloatBuf Gate = FloatBuf(pc.gate_ptr);
+    FloatBuf Up   = FloatBuf(pc.up_ptr);
+    FloatBuf Out  = FloatBuf(pc.out_ptr);
+
+    if (pc.mode == 0u) {
+        if (!active_tok) {
+            Out.v[idx] = 0.0;
+            return;
+        }
+        float g = Gate.v[idx];
+        float u = Up.v[idx];
+        float sig = 1.0 / (1.0 + exp(-g));
+        Out.v[idx] = (g * sig) * u;
+    } else {
+        FloatBuf dGate = FloatBuf(pc.dgate_ptr);
+        FloatBuf dUp   = FloatBuf(pc.dup_ptr);
+        if (!active_tok) {
+            dGate.v[idx] = 0.0;
+            dUp.v[idx] = 0.0;
+            return;
+        }
+        float g = Gate.v[idx];
+        float u = Up.v[idx];
+        float dout = Out.v[idx];
+        float sig = 1.0 / (1.0 + exp(-g));
+        float silu = g * sig;
+        float dsilu = sig * (1.0 + g * (1.0 - sig));
+        dUp.v[idx]   = dout * silu;
+        dGate.v[idx] = dout * u * dsilu;
+    }
+}

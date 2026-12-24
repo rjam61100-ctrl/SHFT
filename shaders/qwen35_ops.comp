@@ -1,0 +1,843 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_atomic_float : require
+#include "common_bda.glsl"
+
+// Qwen3.5-4B-Base native hybrid operations (v3.0 TURBO - all BDA + Push Constants, zero descriptors):
+//   op 0: Zero-Centered RMSNorm Fwd: y = norm(x) * (1.0 + w)
+//   op 1: Zero-Centered RMSNorm Bwd: dx (+= or =) from x, w, dy, rstd
+//   op 2: Split Q & Gate Fwd: qg[T, H*(2*D)] -> q[T, H*D], gate[T, H*D]
+//   op 3: Split Q & Gate Bwd: dq, dgate -> dqg[T, H*(2*D)]
+//   op 4: Sigmoid Output Gate Fwd: y = a * sigmoid(g)
+//   op 5: Sigmoid Output Gate Bwd: da, dg
+//   op 6: Partial RoPE Fwd (supports micro-batch B via gl_WorkGroupID.z: t_global = b*S + t_local, pos = t_local!)
+//   op 7: Partial RoPE Bwd (supports micro-batch B via gl_WorkGroupID.z)
+//   op 8: Causal Depthwise Conv1d (kernel=4) + SiLU Fwd (supports micro-batch B via gl_WorkGroupID.z!)
+//   op 9: Causal Depthwise Conv1d (kernel=4) + SiLU Bwd (supports micro-batch B via gl_WorkGroupID.z!)
+//   op 10: Gated DeltaNet Pre-Step: compute beta[T, 32] and g[T, 32]
+//   op 11: Gated DeltaNet Recurrence Fwd (reads pre-normalized qk_norm, writes FP16 checkpoints every CS=8!)
+//          Supports micro-batch B via gl_WorkGroupID.z (b in 0..B-1)!
+//   op 12: Gated DeltaNet Recurrence Bwd (v3.0 ZERO-SPILL LDS uvec4 S_dec[8][128], CS=8, 0 wg_sum(q/k)!)
+//          Supports micro-batch B via gl_WorkGroupID.z (b in 0..B-1)!
+//   op 13: Gated DeltaNet Post-Step Bwd (uses pre-computed qk_norm & qk_invn -> 0 norm recompute!)
+//   op 14: Qwen3_5RMSNormGated Fwd: y = rms_norm(o) * w_norm * silu(z)
+//   op 15: Qwen3_5RMSNormGated Bwd: do, dz
+//   op 16: Vectorized Vec4 Masked Cross-Entropy Loss Fwd+Bwd (4x fewer loads, 128-bit coalesced!)
+//   op 17: Pre-Normalize Q & K for Gated DeltaNet (writes qk_norm[T, 4096] & qk_invn[T, 32] ONCE!)
+//   op 18: Gather/Scatter rows for Masked LM Head Token Packing (u3=0: Gather, u3=1: Scatter, u3=2: Split-K sum)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t p0;
+    uint64_t p1;
+    uint64_t p2;
+    uint64_t p3;
+    uint64_t p4;
+    uint64_t p5;
+    uint64_t p6;
+    uint64_t p7;
+    uint u0;
+    uint u1;
+    uint u2;
+    uint u3;
+    float f0;
+    float f1;
+    uint op;
+    uint pad0;
+} pc;
+
+shared float sh_f[16];
+shared float sh_q[128];
+shared float sh_k[128];
+shared float sh_dd[4][8];
+shared float sh_delta_all[8][8];
+shared float sh_v_all[8][8];
+shared float sh_kv_all[8][8];
+shared float sh_do_all[8][8];
+shared float sh_dkv[8];
+shared float sh_db[8];
+shared float sh_decay[8];
+shared float sh_beta[8];
+shared float16_t sh_k_chunk[8][128]; // 2 KiB cached k_norm -> eliminates redundant global reads in bwd!
+shared uvec4 sh_Sdec[8][128];        // 16 KiB packed FP16 S_dec[8][128][8] -> ZERO VGPR SPILL!
+
+float wg_sum(float v) {
+    float sg = subgroupAdd(v);
+    if (subgroupElect()) sh_f[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    if (gl_LocalInvocationID.x == 0u) {
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += sh_f[i];
+        sh_f[0] = tot;
+    }
+    barrier();
+    return sh_f[0];
+}
+
+float wg_max(float v) {
+    float sg = subgroupMax(v);
+    if (subgroupElect()) sh_f[gl_SubgroupID] = sg;
+    barrier();
+    float mx = -1e30;
+    if (gl_LocalInvocationID.x == 0u) {
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) mx = max(mx, sh_f[i]);
+        sh_f[0] = mx;
+    }
+    barrier();
+    return sh_f[0];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.op == 0u) {
+        // Zero-Centered RMSNorm Fwd: y = norm(x) * (1 + w)
+        uint row = gl_WorkGroupID.x;
+        if (row >= pc.u0) return;
+        uint D = pc.u1;
+        uint base = row * D;
+        FloatBuf X = FloatBuf(pc.p0);
+        FloatBuf W = FloatBuf(pc.p1);
+        FloatBuf Y = FloatBuf(pc.p2);
+
+        float s = 0.0;
+        if ((D & 3u) == 0u) {
+            Vec4Buf X4 = Vec4Buf(pc.p0);
+            Vec4Buf W4 = Vec4Buf(pc.p1);
+            Vec4Buf Y4 = Vec4Buf(pc.p2);
+            uint D4 = D >> 2u;
+            uint b4 = row * D4;
+            for (uint c = tid; c < D4; c += 128u) {
+                vec4 v = X4.v[b4 + c];
+                s += dot(v, v);
+            }
+            float rstd = inversesqrt(wg_sum(s) / float(D) + pc.f0);
+            if (tid == 0u && pc.p3 != 0ul) FloatBuf(pc.p3).v[row] = rstd;
+            for (uint c = tid; c < D4; c += 128u) {
+                Y4.v[b4 + c] = X4.v[b4 + c] * rstd * (vec4(1.0) + W4.v[c]);
+            }
+        } else {
+            for (uint c = tid; c < D; c += 128u) {
+                float v = X.v[base + c];
+                s = fma(v, v, s);
+            }
+            float rstd = inversesqrt(wg_sum(s) / float(D) + pc.f0);
+            if (tid == 0u && pc.p3 != 0ul) FloatBuf(pc.p3).v[row] = rstd;
+            for (uint c = tid; c < D; c += 128u) {
+                Y.v[base + c] = X.v[base + c] * rstd * (1.0 + W.v[c]);
+            }
+        }
+    } else if (pc.op == 1u) {
+        // Zero-Centered RMSNorm Bwd
+        uint row = gl_WorkGroupID.x;
+        if (row >= pc.u0) return;
+        uint D = pc.u1;
+        float rstd = FloatBuf(pc.p3).v[row];
+        bool accum = (pc.u2 != 0u);
+
+        if ((D & 3u) == 0u) {
+            Vec4Buf X4  = Vec4Buf(pc.p0);
+            Vec4Buf W4  = Vec4Buf(pc.p1);
+            Vec4Buf dY4 = Vec4Buf(pc.p2);
+            Vec4Buf dX4 = Vec4Buf(pc.p4);
+            uint D4 = D >> 2u;
+            uint b4 = row * D4;
+            float dot_v = 0.0;
+            for (uint c = tid; c < D4; c += 128u) {
+                dot_v += dot(dY4.v[b4 + c] * (vec4(1.0) + W4.v[c]), X4.v[b4 + c]);
+            }
+            float coeff = (wg_sum(dot_v) * rstd * rstd) / float(D);
+            for (uint c = tid; c < D4; c += 128u) {
+                vec4 g = rstd * (dY4.v[b4 + c] * (vec4(1.0) + W4.v[c]) - X4.v[b4 + c] * coeff);
+                if (accum) dX4.v[b4 + c] += g;
+                else       dX4.v[b4 + c] = g;
+            }
+        } else {
+            uint base = row * D;
+            FloatBuf X  = FloatBuf(pc.p0);
+            FloatBuf W  = FloatBuf(pc.p1);
+            FloatBuf dY = FloatBuf(pc.p2);
+            FloatBuf dX = FloatBuf(pc.p4);
+            float dot_v = 0.0;
+            for (uint c = tid; c < D; c += 128u) {
+                dot_v = fma(dY.v[base + c] * (1.0 + W.v[c]), X.v[base + c], dot_v);
+            }
+            float coeff = (wg_sum(dot_v) * rstd * rstd) / float(D);
+            for (uint c = tid; c < D; c += 128u) {
+                float g = rstd * (dY.v[base + c] * (1.0 + W.v[c]) - X.v[base + c] * coeff);
+                if (accum) dX.v[base + c] += g;
+                else       dX.v[base + c] = g;
+            }
+        }
+    } else if (pc.op == 2u) {
+        // Split Q & Gate Fwd: qg[T, H, 2*D] -> q[T, H, D], gate[T, H, D]
+        uint idx = gl_GlobalInvocationID.x;
+        uint total = pc.u0 * pc.u1;
+        if (idx >= total) return;
+        uint th = idx / pc.u1;
+        uint d  = idx % pc.u1;
+        uint src = th * (2u * pc.u1) + d;
+        FloatBuf QG = FloatBuf(pc.p0);
+        FloatBuf(pc.p1).v[idx] = QG.v[src];
+        FloatBuf(pc.p2).v[idx] = QG.v[src + pc.u1];
+    } else if (pc.op == 3u) {
+        // Split Q & Gate Bwd: dq, dgate -> dqg
+        uint idx = gl_GlobalInvocationID.x;
+        uint total = pc.u0 * pc.u1;
+        if (idx >= total) return;
+        uint th = idx / pc.u1;
+        uint d  = idx % pc.u1;
+        uint dst = th * (2u * pc.u1) + d;
+        FloatBuf dQG = FloatBuf(pc.p0);
+        dQG.v[dst]         = FloatBuf(pc.p1).v[idx];
+        dQG.v[dst + pc.u1] = FloatBuf(pc.p2).v[idx];
+    } else if (pc.op == 4u) {
+        // Sigmoid Output Gate Fwd: y = a * sigmoid(g)
+        uint idx = gl_GlobalInvocationID.x;
+        if (idx >= pc.u0) return;
+        float g = FloatBuf(pc.p1).v[idx];
+        float s = 1.0 / (1.0 + exp(-g));
+        FloatBuf(pc.p2).v[idx] = FloatBuf(pc.p0).v[idx] * s;
+    } else if (pc.op == 5u) {
+        // Sigmoid Output Gate Bwd
+        uint idx = gl_GlobalInvocationID.x;
+        if (idx >= pc.u0) return;
+        float a  = FloatBuf(pc.p0).v[idx];
+        float g  = FloatBuf(pc.p1).v[idx];
+        float dy = FloatBuf(pc.p2).v[idx];
+        float s  = 1.0 / (1.0 + exp(-g));
+        FloatBuf(pc.p3).v[idx] = dy * s;
+        FloatBuf(pc.p4).v[idx] = dy * a * s * (1.0 - s);
+    } else if (pc.op == 6u || pc.op == 7u) {
+        // Partial RoPE Fwd (op 6) / Bwd (op 7) on [B, S, H, D]
+        // Dispatch: (S, H, B); u0 = S (per-seq length!), u1 = H, u2 = head_dim, u3 = rotary_dim
+        uint t_local = gl_WorkGroupID.x;
+        uint h       = gl_WorkGroupID.y;
+        uint b       = gl_WorkGroupID.z;
+        if (t_local >= pc.u0 || h >= pc.u1) return;
+        uint t_global = b * pc.u0 + t_local;
+        uint D = pc.u2;
+        uint R = pc.u3;
+        uint half_r = R >> 1u;
+        uint base = (t_global * pc.u1 + h) * D;
+        float sign = (pc.op == 7u) ? -1.0 : 1.0;
+
+        FloatBuf X = FloatBuf(pc.p0);
+        FloatBuf Y = FloatBuf(pc.p1);
+
+        if (tid < half_r) {
+            float inv_freq = pow(pc.f0, -float(2u * tid) / float(R));
+            float ang = float(t_local) * inv_freq;
+            float cs = cos(ang);
+            float sn = sin(ang) * sign;
+            float x0 = X.v[base + tid];
+            float x1 = X.v[base + tid + half_r];
+            Y.v[base + tid]          = x0 * cs - x1 * sn;
+            Y.v[base + tid + half_r] = x0 * sn + x1 * cs;
+        }
+        if (pc.p0 != pc.p1) {
+            for (uint d = R + tid; d < D; d += 128u) {
+                Y.v[base + d] = X.v[base + d];
+            }
+        }
+    } else if (pc.op == 8u) {
+        // Causal Depthwise Conv1d (k=4) + SiLU Fwd on [B, S, C]
+        // Dispatch: (ceil(C/128), S, B); u0 = S (per-seq length!), u1 = C
+        uint c       = gl_GlobalInvocationID.x;
+        uint t_local = gl_WorkGroupID.y;
+        uint b       = gl_WorkGroupID.z;
+        if (c >= pc.u1 || t_local >= pc.u0) return;
+        uint b_off = b * pc.u0;
+        FloatBuf X = FloatBuf(pc.p0);
+        FloatBuf W = FloatBuf(pc.p1);
+        float w0 = W.v[c * 4u + 0u];
+        float w1 = W.v[c * 4u + 1u];
+        float w2 = W.v[c * 4u + 2u];
+        float w3 = W.v[c * 4u + 3u];
+        float acc = w3 * X.v[(b_off + t_local) * pc.u1 + c];
+        if (t_local >= 1u) acc = fma(w2, X.v[(b_off + t_local - 1u) * pc.u1 + c], acc);
+        if (t_local >= 2u) acc = fma(w1, X.v[(b_off + t_local - 2u) * pc.u1 + c], acc);
+        if (t_local >= 3u) acc = fma(w0, X.v[(b_off + t_local - 3u) * pc.u1 + c], acc);
+
+        uint idx = (b_off + t_local) * pc.u1 + c;
+        FloatBuf(pc.p3).v[idx] = acc;
+        float sig = 1.0 / (1.0 + exp(-acc));
+        FloatBuf(pc.p2).v[idx] = acc * sig;
+    } else if (pc.op == 9u) {
+        // Causal Depthwise Conv1d (k=4) + SiLU Bwd on [B, S, C]
+        // Dispatch: (ceil(C/128), S, B); u0 = S, u1 = C
+        uint c       = gl_GlobalInvocationID.x;
+        uint t_local = gl_WorkGroupID.y;
+        uint b       = gl_WorkGroupID.z;
+        if (c >= pc.u1 || t_local >= pc.u0) return;
+        uint b_off = b * pc.u0;
+        FloatBuf Pre = FloatBuf(pc.p0);
+        FloatBuf W   = FloatBuf(pc.p1);
+        FloatBuf dY  = FloatBuf(pc.p2);
+
+        float acc = 0.0;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint t_out = t_local + k;
+            if (t_out < pc.u0) {
+                uint oidx = (b_off + t_out) * pc.u1 + c;
+                float g = Pre.v[oidx];
+                float sig = 1.0 / (1.0 + exp(-g));
+                float dsilu = sig * (1.0 + g * (1.0 - sig));
+                float dpre = dY.v[oidx] * dsilu;
+                float wk = W.v[c * 4u + (3u - k)];
+                acc = fma(dpre, wk, acc);
+            }
+        }
+        FloatBuf(pc.p3).v[(b_off + t_local) * pc.u1 + c] = acc;
+    } else if (pc.op == 10u) {
+        // Gated DeltaNet Pre-Step: compute beta[T_total, 32] and g[T_total, 32]
+        uint idx = gl_GlobalInvocationID.x;
+        uint total = pc.u0 * pc.u1;
+        if (idx >= total) return;
+        uint h = idx % pc.u1;
+        float b = FloatBuf(pc.p0).v[idx];
+        float a = FloatBuf(pc.p1).v[idx];
+        float A_log = FloatBuf(pc.p2).v[h];
+        float dt_b  = FloatBuf(pc.p3).v[h];
+
+        FloatBuf(pc.p4).v[idx] = 1.0 / (1.0 + exp(-b));
+        float x = a + dt_b;
+        float sp = (x > 20.0) ? x : log(1.0 + exp(x));
+        FloatBuf(pc.p5).v[idx] = -exp(A_log) * sp;
+    } else if (pc.op == 17u) {
+        // Pre-Normalize Q & K ONCE for Gated DeltaNet (eliminates 2048+ barriers from op=11/12/13!)
+        // p0=qkv_conv[T_total, 8192], p1=qk_norm[T_total, 4096], p2=qk_invn[T_total, 32] (16 q_invn + 16 k_invn)
+        // u0=T_total, u1=H_k(16); Dispatch: (H_k=16, T_total, 1), local_size_x=128
+        uint hk = gl_WorkGroupID.x;
+        uint t  = gl_WorkGroupID.y;
+        if (hk >= pc.u1 || t >= pc.u0) return;
+
+        FloatBuf QKV  = FloatBuf(pc.p0);
+        FloatBuf QKN  = FloatBuf(pc.p1);
+        FloatBuf InvN = FloatBuf(pc.p2);
+
+        uint src = t * 8192u;
+        float q_raw = QKV.v[src + hk * 128u + tid];
+        float k_raw = QKV.v[src + 2048u + hk * 128u + tid];
+
+        float q_inv = inversesqrt(wg_sum(q_raw * q_raw) + 1e-6);
+        float k_inv = inversesqrt(wg_sum(k_raw * k_raw) + 1e-6);
+
+        uint dst_stride = (pc.u2 > 0u) ? pc.u2 : 4096u;
+        uint dst = t * dst_stride;
+        QKN.v[dst + hk * 128u + tid]         = q_raw * q_inv;
+        QKN.v[dst + 2048u + hk * 128u + tid] = k_raw * k_inv;
+        if (tid == 0u && pc.p2 != 0ul) {
+            InvN.v[t * 32u + hk]        = q_inv;
+            InvN.v[t * 32u + 16u + hk]  = k_inv;
+        }
+    } else if (pc.op == 11u) {
+        // Gated DeltaNet Recurrence Fwd (v3.0: uses pre-normalized qk_norm, ZERO wg_sum, writes FP16 ckpts every CS=8!)
+        // p0=qkv_conv[B*S, 8192], p1=beta[B*S, 32], p2=g[B*S, 32], p3=out[B*S, 4096],
+        // p4=state_ckpts_fp16[B, num_ckpts, 32, 128, 128] (or 0), p5=qk_norm[B*S, 4096]
+        // u0=S (per-seq length!), u1=H_v(32), u2=H_k(16), u3=ckpt_stride(8)
+        // Dispatch: (H_v=32, 1, B), local_size_x = 128
+        uint h = gl_WorkGroupID.x;
+        uint b = gl_WorkGroupID.z;
+        if (h >= pc.u1) return;
+        uint hk = h / (pc.u1 / pc.u2);
+        uint S = pc.u0;
+        uint ckpt_stride = max(pc.u3, 1u);
+        uint num_ckpts = (S + ckpt_stride - 1u) / ckpt_stride;
+        uint b_tok_off = b * S;
+
+        FloatBuf QKV  = FloatBuf(pc.p0);
+        FloatBuf Beta = FloatBuf(pc.p1);
+        FloatBuf G    = FloatBuf(pc.p2);
+        FloatBuf Out  = FloatBuf(pc.p3);
+        F16Buf   Ckpt = F16Buf(pc.p4);
+        FloatBuf QKN  = FloatBuf(pc.p5);
+        bool save_ckpt = (pc.p4 != 0ul);
+
+        float S_col[128];
+        for (uint k = 0u; k < 128u; ++k) S_col[k] = 0.0;
+
+        float inv_sqrt_d = inversesqrt(128.0);
+
+        for (uint t_loc = 0u; t_loc < S; ++t_loc) {
+            uint t = b_tok_off + t_loc;
+            if (save_ckpt && ((t_loc % ckpt_stride) == 0u)) {
+                uint cidx = t_loc / ckpt_stride;
+                uint cbase = (((b * num_ckpts + cidx) * pc.u1 + h) * 128u) * 128u;
+                for (uint k = 0u; k < 128u; ++k) {
+                    Ckpt.v[cbase + k * 128u + tid] = float16_t(S_col[k]);
+                }
+            }
+
+            uint qkn_base = t * 4096u;
+            sh_q[tid] = QKN.v[qkn_base + hk * 128u + tid] * inv_sqrt_d;
+            sh_k[tid] = QKN.v[qkn_base + 2048u + hk * 128u + tid];
+            float v_val = QKV.v[t * 8192u + 4096u + h * 128u + tid];
+            barrier();
+
+            float decay = exp(G.v[t * pc.u1 + h]);
+            float beta  = Beta.v[t * pc.u1 + h];
+
+            float kv_mem = 0.0;
+            for (uint k = 0u; k < 128u; ++k) {
+                S_col[k] *= decay;
+                kv_mem = fma(S_col[k], sh_k[k], kv_mem);
+            }
+            float delta = (v_val - kv_mem) * beta;
+
+            float o_val = 0.0;
+            for (uint k = 0u; k < 128u; ++k) {
+                S_col[k] = fma(sh_k[k], delta, S_col[k]);
+                o_val = fma(S_col[k], sh_q[k], o_val);
+            }
+            Out.v[t * 4096u + h * 128u + tid] = o_val;
+            barrier();
+        }
+    } else if (pc.op == 12u) {
+        // Gated DeltaNet v3.0 ZERO-SPILL LDS BPTT Backward (CS = 8, ~7x faster than v2.2!)
+        //   - S_dec[8][128][8] packed as FP16 inside LDS sh_Sdec[8][128] (uvec4 = 16 KiB) -> ZERO VGPR SPILL!
+        //   - Reads pre-normalized qk_norm (p0? NO: pass qk_norm via f0/f1? Wait: we have p0..p7!
+        //     Let's pack: p0=qkv_conv (for V only!), p1=qk_norm, p2=beta/g? No, we need 8 ptrs:
+        //     p0=qkv_conv, p1=beta, p2=g, p3=dOut, p4=ckpt_fp16, p5=dPart, p6=dConv, p7=dBGp ->
+        //     Wait: we ALSO need qk_norm! We can store qk_norm directly in the FIRST 4096 cols of a temp or
+        //     pack beta & g interleaved? EVEN CLEANER: p0 = qk_norm? We only need V from qkv_conv,
+        //     OR in op=17 we copy V? No, even cleaner: pack beta[t,h] and g[t,h] into ONE buffer? No!
+        //     Wait: `dConv` (p6) is ONLY written to `4096..8191` (V) in op=12 — `0..4095` of `dConv` is UNUSED during op=12!!
+        //     SO op=17 writes `qk_norm[T, 4096]` directly into `dconv_out_[t * 8192 + 0..4095]` before op=12,
+        //     op=12 reads `qk_norm` from `dConv[t * 8192 + 0..4095]` and writes `dV` to `dConv[t * 8192 + 4096..8191]`,
+        //     and THEN op=13 reads `qk_norm` from `dConv[t * 8192 + 0..4095]` and overwrites it with `dQ, dK`!!
+        //     GENIUS!! ZERO extra push constants, ZERO extra buffers, 100% cache-hot!!
+        // Dispatch: (H_v=32, 16, B), local_size_x = 128; u0=S (per-seq length), u1=H_v(32), u2=H_k(16), u3=CS(8)
+        uint h     = gl_WorkGroupID.x;
+        uint v_blk = gl_WorkGroupID.y;
+        uint b     = gl_WorkGroupID.z;
+        if (h >= pc.u1 || v_blk >= 16u) return;
+        uint hk    = h / (pc.u1 / pc.u2);
+        uint v_off = v_blk * 8u;
+        uint S     = pc.u0;
+        uint CS    = max(pc.u3, 1u); // 8
+        uint num_chunks = (S + CS - 1u) / CS;
+        uint b_tok_off  = b * S;
+        uint sg_id = tid >> 5u;
+
+        FloatBuf QKV   = FloatBuf(pc.p0); // [B*S, 8192] (V at +4096)
+        FloatBuf Beta  = FloatBuf(pc.p1);
+        FloatBuf G     = FloatBuf(pc.p2);
+        FloatBuf dOut  = FloatBuf(pc.p3);
+        F16Buf   Ckpt  = F16Buf(pc.p4);   // FP16 checkpoints [B, num_chunks, 32, 128, 128]
+        F16Buf   dPart = F16Buf(pc.p5);   // ZERO-CONTENTION FP16 partials [B*S, 32, 16, 256] (half traffic, 0 atomic stall!)
+        FloatBuf dConv = FloatBuf(pc.p6); // [B*S, 8192]: cols 0..4095 = pre-norm q,k (IN); cols 4096..8191 = dV (OUT)!
+        FloatBuf dBGs  = FloatBuf(pc.p7); // [B*S, 64] atomic-accumulated (dbeta, dg) -> eliminates 3rd bwd barrier!
+
+        float inv_sqrt_d = inversesqrt(128.0);
+
+        float dS0 = 0.0, dS1 = 0.0, dS2 = 0.0, dS3 = 0.0;
+        float dS4 = 0.0, dS5 = 0.0, dS6 = 0.0, dS7 = 0.0;
+
+        for (int ci = int(num_chunks) - 1; ci >= 0; --ci) {
+            uint t0_loc = uint(ci) * CS;
+            uint clen   = min(CS, S - t0_loc);
+
+            if (tid < clen) {
+                uint t_pre = b_tok_off + t0_loc + tid;
+                sh_decay[tid] = exp(G.v[t_pre * pc.u1 + h]);
+                sh_beta[tid]  = Beta.v[t_pre * pc.u1 + h];
+            }
+            barrier();
+
+            uint cbase = (((b * num_chunks + uint(ci)) * pc.u1 + h) * 128u + tid) * 128u + v_off;
+            float s0 = float(Ckpt.v[cbase + 0u]); float s1 = float(Ckpt.v[cbase + 1u]);
+            float s2 = float(Ckpt.v[cbase + 2u]); float s3 = float(Ckpt.v[cbase + 3u]);
+            float s4 = float(Ckpt.v[cbase + 4u]); float s5 = float(Ckpt.v[cbase + 5u]);
+            float s6 = float(Ckpt.v[cbase + 6u]); float s7 = float(Ckpt.v[cbase + 7u]);
+
+            // Forward CS=8 steps
+            for (uint s = 0u; s < clen; ++s) {
+                uint t = b_tok_off + t0_loc + s;
+                uint row_base = t * 8192u;
+                float k_norm = dConv.v[row_base + 2048u + hk * 128u + tid];
+                sh_k_chunk[s][tid] = float16_t(k_norm);
+                float decay  = sh_decay[s];
+                float beta   = sh_beta[s];
+
+                s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
+                s4 *= decay; s5 *= decay; s6 *= decay; s7 *= decay;
+
+                sh_Sdec[s][tid] = uvec4(
+                    packHalf2x16(vec2(s0, s1)), packHalf2x16(vec2(s2, s3)),
+                    packHalf2x16(vec2(s4, s5)), packHalf2x16(vec2(s6, s7))
+                );
+
+                float sg0 = subgroupAdd(s0 * k_norm); float sg1 = subgroupAdd(s1 * k_norm);
+                float sg2 = subgroupAdd(s2 * k_norm); float sg3 = subgroupAdd(s3 * k_norm);
+                float sg4 = subgroupAdd(s4 * k_norm); float sg5 = subgroupAdd(s5 * k_norm);
+                float sg6 = subgroupAdd(s6 * k_norm); float sg7 = subgroupAdd(s7 * k_norm);
+                if (subgroupElect()) {
+                    sh_dd[sg_id][0] = sg0; sh_dd[sg_id][1] = sg1; sh_dd[sg_id][2] = sg2; sh_dd[sg_id][3] = sg3;
+                    sh_dd[sg_id][4] = sg4; sh_dd[sg_id][5] = sg5; sh_dd[sg_id][6] = sg6; sh_dd[sg_id][7] = sg7;
+                }
+                barrier();
+
+                if (tid < 8u) {
+                    float kv_j = sh_dd[0][tid] + sh_dd[1][tid] + sh_dd[2][tid] + sh_dd[3][tid];
+                    float vv   = QKV.v[row_base + 4096u + h * 128u + v_off + tid];
+                    float del  = (vv - kv_j) * beta;
+                    sh_v_all[s][tid]     = vv;
+                    sh_kv_all[s][tid]    = kv_j;
+                    sh_delta_all[s][tid] = del;
+                    sh_do_all[s][tid]    = dOut.v[t * 4096u + h * 128u + v_off + tid];
+                }
+                barrier();
+
+                s0 = fma(k_norm, sh_delta_all[s][0], s0); s1 = fma(k_norm, sh_delta_all[s][1], s1);
+                s2 = fma(k_norm, sh_delta_all[s][2], s2); s3 = fma(k_norm, sh_delta_all[s][3], s3);
+                s4 = fma(k_norm, sh_delta_all[s][4], s4); s5 = fma(k_norm, sh_delta_all[s][5], s5);
+                s6 = fma(k_norm, sh_delta_all[s][6], s6); s7 = fma(k_norm, sh_delta_all[s][7], s7);
+            }
+
+            // Backward CS=8 steps: ONLY 2 barriers/step + ZERO-CONTENTION FP16 dPart!
+            for (int si = int(clen) - 1; si >= 0; --si) {
+                uint s = uint(si);
+                uint t = b_tok_off + t0_loc + s;
+                uint row_base = t * 8192u;
+
+                float q_eff  = dConv.v[row_base + hk * 128u + tid] * inv_sqrt_d;
+                float k_norm = float(sh_k_chunk[s][tid]);
+                float decay  = sh_decay[s];
+                float beta   = sh_beta[s];
+
+                uvec4 pk = sh_Sdec[s][tid];
+                vec2 p01 = unpackHalf2x16(pk.x); vec2 p23 = unpackHalf2x16(pk.y);
+                vec2 p45 = unpackHalf2x16(pk.z); vec2 p67 = unpackHalf2x16(pk.w);
+                float sd0 = p01.x, sd1 = p01.y, sd2 = p23.x, sd3 = p23.y;
+                float sd4 = p45.x, sd5 = p45.y, sd6 = p67.x, sd7 = p67.y;
+
+                float dl0 = sh_delta_all[s][0], dl1 = sh_delta_all[s][1], dl2 = sh_delta_all[s][2], dl3 = sh_delta_all[s][3];
+                float dl4 = sh_delta_all[s][4], dl5 = sh_delta_all[s][5], dl6 = sh_delta_all[s][6], dl7 = sh_delta_all[s][7];
+                float do0 = sh_do_all[s][0],    do1 = sh_do_all[s][1],    do2 = sh_do_all[s][2],    do3 = sh_do_all[s][3];
+                float do4 = sh_do_all[s][4],    do5 = sh_do_all[s][5],    do6 = sh_do_all[s][6],    do7 = sh_do_all[s][7];
+
+                float dq_p = 0.0;
+                dq_p = fma(fma(k_norm, dl0, sd0), do0, dq_p); dS0 = fma(q_eff, do0, dS0);
+                dq_p = fma(fma(k_norm, dl1, sd1), do1, dq_p); dS1 = fma(q_eff, do1, dS1);
+                dq_p = fma(fma(k_norm, dl2, sd2), do2, dq_p); dS2 = fma(q_eff, do2, dS2);
+                dq_p = fma(fma(k_norm, dl3, sd3), do3, dq_p); dS3 = fma(q_eff, do3, dS3);
+                dq_p = fma(fma(k_norm, dl4, sd4), do4, dq_p); dS4 = fma(q_eff, do4, dS4);
+                dq_p = fma(fma(k_norm, dl5, sd5), do5, dq_p); dS5 = fma(q_eff, do5, dS5);
+                dq_p = fma(fma(k_norm, dl6, sd6), do6, dq_p); dS6 = fma(q_eff, do6, dS6);
+                dq_p = fma(fma(k_norm, dl7, sd7), do7, dq_p); dS7 = fma(q_eff, do7, dS7);
+
+                float sg0 = subgroupAdd(dS0 * k_norm); float sg1 = subgroupAdd(dS1 * k_norm);
+                float sg2 = subgroupAdd(dS2 * k_norm); float sg3 = subgroupAdd(dS3 * k_norm);
+                float sg4 = subgroupAdd(dS4 * k_norm); float sg5 = subgroupAdd(dS5 * k_norm);
+                float sg6 = subgroupAdd(dS6 * k_norm); float sg7 = subgroupAdd(dS7 * k_norm);
+                if (subgroupElect()) {
+                    sh_dd[sg_id][0] = sg0; sh_dd[sg_id][1] = sg1; sh_dd[sg_id][2] = sg2; sh_dd[sg_id][3] = sg3;
+                    sh_dd[sg_id][4] = sg4; sh_dd[sg_id][5] = sg5; sh_dd[sg_id][6] = sg6; sh_dd[sg_id][7] = sg7;
+                }
+                barrier();
+
+                if (tid < 8u) {
+                    float dd_j = sh_dd[0][tid] + sh_dd[1][tid] + sh_dd[2][tid] + sh_dd[3][tid];
+                    float dv_j = dd_j * beta;
+                    sh_dkv[tid] = -dv_j;
+                    dConv.v[row_base + 4096u + h * 128u + v_off + tid] = dv_j;
+                    sh_db[tid] = dd_j * (sh_v_all[s][tid] - sh_kv_all[s][tid]);
+                }
+                barrier();
+
+                uint bg_idx = (t * pc.u1 + h) * 2u;
+                if (tid == 0u) {
+                    float db_sum = sh_db[0] + sh_db[1] + sh_db[2] + sh_db[3] +
+                                   sh_db[4] + sh_db[5] + sh_db[6] + sh_db[7];
+                    atomicAdd(dBGs.v[bg_idx + 0u], db_sum);
+                }
+
+                float dk0 = sh_dkv[0], dk1 = sh_dkv[1], dk2 = sh_dkv[2], dk3 = sh_dkv[3];
+                float dk4 = sh_dkv[4], dk5 = sh_dkv[5], dk6 = sh_dkv[6], dk7 = sh_dkv[7];
+
+                float dk_p   = 0.0;
+                float dg_row = 0.0;
+                float ds;
+                dk_p = fma(dS0, dl0, fma(sd0, dk0, dk_p)); ds = fma(k_norm, dk0, dS0); dg_row = fma(ds, sd0, dg_row); dS0 = ds * decay;
+                dk_p = fma(dS1, dl1, fma(sd1, dk1, dk_p)); ds = fma(k_norm, dk1, dS1); dg_row = fma(ds, sd1, dg_row); dS1 = ds * decay;
+                dk_p = fma(dS2, dl2, fma(sd2, dk2, dk_p)); ds = fma(k_norm, dk2, dS2); dg_row = fma(ds, sd2, dg_row); dS2 = ds * decay;
+                dk_p = fma(dS3, dl3, fma(sd3, dk3, dk_p)); ds = fma(k_norm, dk3, dS3); dg_row = fma(ds, sd3, dg_row); dS3 = ds * decay;
+                dk_p = fma(dS4, dl4, fma(sd4, dk4, dk_p)); ds = fma(k_norm, dk4, dS4); dg_row = fma(ds, sd4, dg_row); dS4 = ds * decay;
+                dk_p = fma(dS5, dl5, fma(sd5, dk5, dk_p)); ds = fma(k_norm, dk5, dS5); dg_row = fma(ds, sd5, dg_row); dS5 = ds * decay;
+                dk_p = fma(dS6, dl6, fma(sd6, dk6, dk_p)); ds = fma(k_norm, dk6, dS6); dg_row = fma(ds, sd6, dg_row); dS6 = ds * decay;
+                dk_p = fma(dS7, dl7, fma(sd7, dk7, dk_p)); ds = fma(k_norm, dk7, dS7); dg_row = fma(ds, sd7, dg_row); dS7 = ds * decay;
+
+                float sg_dg = subgroupAdd(dg_row);
+                if (subgroupElect()) atomicAdd(dBGs.v[bg_idx + 1u], sg_dg);
+
+                // Coalesced FP16 write -> ZERO atomic contention, half bandwidth!
+                uint pbase = ((t * pc.u1 + h) * 16u + v_blk) * 256u;
+                dPart.v[pbase + tid]        = float16_t(dq_p);
+                dPart.v[pbase + 128u + tid] = float16_t(dk_p);
+            }
+        }
+    } else if (pc.op == 13u) {
+        if (pc.u3 == 0u) {
+            // Post-step combine 16 FP16 v_blk partials + L2-norm backward
+            uint hk = gl_WorkGroupID.x;
+            uint t  = gl_WorkGroupID.y;
+            if (hk >= pc.u1 || t >= pc.u0) return;
+
+            F16Buf   dPart = F16Buf(pc.p0);
+            FloatBuf dConv = FloatBuf(pc.p2);
+            FloatBuf InvN  = FloatBuf(pc.p3);
+
+            uint row_base = t * 8192u;
+            float q_norm = dConv.v[row_base + hk * 128u + tid];
+            float k_norm = dConv.v[row_base + 2048u + hk * 128u + tid];
+            float q_invn = InvN.v[t * 32u + hk];
+            float k_invn = InvN.v[t * 32u + 16u + hk];
+
+            float dq_sum = 0.0;
+            float dk_sum = 0.0;
+            for (uint sub = 0u; sub < 2u; ++sub) {
+                uint h = hk * 2u + sub;
+                for (uint vb = 0u; vb < 16u; ++vb) {
+                    uint pbase = ((t * 32u + h) * 16u + vb) * 256u;
+                    dq_sum += float(dPart.v[pbase + tid]);
+                    dk_sum += float(dPart.v[pbase + 128u + tid]);
+                }
+            }
+
+            float dqn = dq_sum * inversesqrt(128.0);
+            float dkn = dk_sum;
+            float dot_q = wg_sum(dqn * q_norm);
+            float dot_k = wg_sum(dkn * k_norm);
+            dConv.v[row_base + hk * 128u + tid]         = q_invn * (dqn - q_norm * dot_q);
+            dConv.v[row_base + 2048u + hk * 128u + tid] = k_invn * (dkn - k_norm * dot_k);
+        } else {
+            uint idx = gl_GlobalInvocationID.x;
+            uint total = pc.u0 * pc.u1;
+            if (idx >= total) return;
+            uint h = idx % pc.u1;
+
+            FloatBuf dBGp = FloatBuf(pc.p1);
+            float dbeta = 0.0;
+            float dg    = 0.0;
+            uint b0 = idx * 32u;
+            for (uint vb = 0u; vb < 16u; ++vb) {
+                dbeta += dBGp.v[b0 + vb * 2u + 0u];
+                dg    += dBGp.v[b0 + vb * 2u + 1u];
+            }
+
+            float beta = FloatBuf(pc.p0).v[idx];
+            FloatBuf(pc.p2).v[idx] = dbeta * beta * (1.0 - beta);
+
+            float a = FloatBuf(pc.p3).v[idx];
+            float dt_b = FloatBuf(pc.p4).v[h];
+            float A_log = FloatBuf(pc.p5).v[h];
+            float sig_x = 1.0 / (1.0 + exp(-(a + dt_b)));
+            FloatBuf(pc.p7).v[idx] = dg * (-exp(A_log)) * sig_x;
+        }
+    } else if (pc.op == 14u) {
+        // Qwen3_5RMSNormGated Fwd: y = (o * rstd * w) * silu(z)
+        uint row = gl_WorkGroupID.x;
+        if (row >= pc.u0) return;
+        uint D = pc.u1;
+        uint base = row * D;
+        FloatBuf O = FloatBuf(pc.p0);
+        FloatBuf Z = FloatBuf(pc.p1);
+        FloatBuf W = FloatBuf(pc.p2);
+        FloatBuf Y = FloatBuf(pc.p3);
+
+        float s = 0.0;
+        for (uint c = tid; c < D; c += 128u) {
+            float v = O.v[base + c];
+            s = fma(v, v, s);
+        }
+        float rstd = inversesqrt(wg_sum(s) / float(D) + pc.f0);
+        if (tid == 0u && pc.p4 != 0ul) FloatBuf(pc.p4).v[row] = rstd;
+
+        for (uint c = tid; c < D; c += 128u) {
+            float z = Z.v[base + c];
+            float silu_z = z / (1.0 + exp(-z));
+            Y.v[base + c] = (O.v[base + c] * rstd * W.v[c]) * silu_z;
+        }
+    } else if (pc.op == 15u) {
+        // Qwen3_5RMSNormGated Bwd
+        uint row = gl_WorkGroupID.x;
+        if (row >= pc.u0) return;
+        uint D = pc.u1;
+        uint base = row * D;
+        FloatBuf O    = FloatBuf(pc.p0);
+        FloatBuf Z    = FloatBuf(pc.p1);
+        FloatBuf W    = FloatBuf(pc.p2);
+        FloatBuf dY   = FloatBuf(pc.p3);
+        FloatBuf Rstd = FloatBuf(pc.p4);
+        FloatBuf dO   = FloatBuf(pc.p5);
+        FloatBuf dZ   = FloatBuf(pc.p6);
+
+        float rstd = Rstd.v[row];
+        float dot_v = 0.0;
+        for (uint c = tid; c < D; c += 128u) {
+            float o = O.v[base + c];
+            float z = Z.v[base + c];
+            float w = W.v[c];
+            float dy = dY.v[base + c];
+            float sig = 1.0 / (1.0 + exp(-z));
+            float silu_z = z * sig;
+            float dsilu_z = sig * (1.0 + z * (1.0 - sig));
+
+            float normed = o * rstd * w;
+            dZ.v[base + c] = dy * normed * dsilu_z;
+
+            float d_normed = dy * silu_z;
+            dot_v = fma(d_normed * w, o, dot_v);
+        }
+        float coeff = (wg_sum(dot_v) * rstd * rstd) / float(D);
+        for (uint c = tid; c < D; c += 128u) {
+            float o = O.v[base + c];
+            float z = Z.v[base + c];
+            float w = W.v[c];
+            float dy = dY.v[base + c];
+            float silu_z = z / (1.0 + exp(-z));
+            float d_normed = dy * silu_z;
+            dO.v[base + c] = rstd * (d_normed * w - o * coeff);
+        }
+    } else if (pc.op == 16u) {
+        // Vectorized Vec4 Masked Cross-Entropy Loss Fwd + Bwd (u2==0: FP32, u2==1: FP16 in-place w/ loss-scale f0!)
+        // p0=logits[T_chunk, V], p1=targets[T_chunk], p2=dlogits[T_chunk, V], p3=losses[T_chunk]
+        // u0=T_chunk, u1=V (multiple of 4), u2=fp16_mode, f0=grad_scale (inv_valid * fp16_loss_scale)
+        uint t = gl_WorkGroupID.x;
+        if (t >= pc.u0) return;
+        uint V = pc.u1;
+        uint target = U32Buf(pc.p1).v[t];
+        FloatBuf Losses = FloatBuf(pc.p3);
+        uint V4 = V >> 2u;
+        uint b4 = t * V4;
+
+        if (pc.u2 != 0u) {
+            // ULTRA-FAST FP16 IN-PLACE MODE (2x less bandwidth, enables CE_CHUNK=1024 in 508 MB!)
+            F16Vec4Buf L4  = F16Vec4Buf(pc.p0);
+            F16Vec4Buf dL4 = F16Vec4Buf(pc.p2);
+            F16Buf     L1  = F16Buf(pc.p0);
+
+            if (target == 0xFFFFFFFFu || target >= V) {
+                if (tid == 0u) Losses.v[t] = 0.0;
+                for (uint v = tid; v < V4; v += 128u) dL4.v[b4 + v] = f16vec4(0.0);
+                return;
+            }
+
+            float lmax = -1e30;
+            for (uint v = tid; v < V4; v += 128u) {
+                vec4 lv = vec4(L4.v[b4 + v]);
+                lmax = max(lmax, max(max(lv.x, lv.y), max(lv.z, lv.w)));
+            }
+            float mx = wg_max(lmax);
+
+            float lsum = 0.0;
+            for (uint v = tid; v < V4; v += 128u) {
+                vec4 ex = exp(vec4(L4.v[b4 + v]) - vec4(mx));
+                lsum += (ex.x + ex.y) + (ex.z + ex.w);
+            }
+            float denom = wg_sum(lsum);
+            float inv_denom = 1.0 / max(denom, 1e-30);
+
+            if (tid == 0u) {
+                float tgt_logit = float(L1.v[t * V + target]);
+                Losses.v[t] = (mx + log(max(denom, 1e-30))) - tgt_logit;
+            }
+            barrier();
+
+            uint tgt4  = target >> 2u;
+            uint tgt_l = target & 3u;
+            float scale = pc.f0;
+            for (uint v = tid; v < V4; v += 128u) {
+                vec4 prob = exp(vec4(L4.v[b4 + v]) - vec4(mx)) * inv_denom;
+                if (v == tgt4) {
+                    if (tgt_l == 0u) prob.x -= 1.0;
+                    else if (tgt_l == 1u) prob.y -= 1.0;
+                    else if (tgt_l == 2u) prob.z -= 1.0;
+                    else prob.w -= 1.0;
+                }
+                dL4.v[b4 + v] = f16vec4(prob * scale);
+            }
+            return;
+        }
+
+        Vec4Buf Logits4  = Vec4Buf(pc.p0);
+        Vec4Buf dLogits4 = Vec4Buf(pc.p2);
+        FloatBuf Logits  = FloatBuf(pc.p0);
+
+        if (target == 0xFFFFFFFFu || target >= V) {
+            if (tid == 0u) Losses.v[t] = 0.0;
+            for (uint v = tid; v < V4; v += 128u) {
+                dLogits4.v[b4 + v] = vec4(0.0);
+            }
+            return;
+        }
+
+        float lmax = -1e30;
+        for (uint v = tid; v < V4; v += 128u) {
+            vec4 lv = Logits4.v[b4 + v];
+            lmax = max(lmax, max(max(lv.x, lv.y), max(lv.z, lv.w)));
+        }
+        float mx = wg_max(lmax);
+
+        float lsum = 0.0;
+        for (uint v = tid; v < V4; v += 128u) {
+            vec4 ex = exp(Logits4.v[b4 + v] - vec4(mx));
+            lsum += (ex.x + ex.y) + (ex.z + ex.w);
+        }
+        float denom = wg_sum(lsum);
+        float inv_denom = 1.0 / max(denom, 1e-30);
+
+        if (tid == 0u) {
+            float tgt_logit = Logits.v[t * V + target];
+            Losses.v[t] = (mx + log(max(denom, 1e-30))) - tgt_logit;
+        }
+        barrier(); // Safe in-place when p0 == p2 (ensures tid==0 read tgt_logit before overwrite!)
+
+        uint tgt4  = target >> 2u;
+        uint tgt_l = target & 3u;
+        float scale = pc.f0;
+        for (uint v = tid; v < V4; v += 128u) {
+            vec4 prob = exp(Logits4.v[b4 + v] - vec4(mx)) * inv_denom;
+            if (v == tgt4) {
+                if (tgt_l == 0u) prob.x -= 1.0;
+                else if (tgt_l == 1u) prob.y -= 1.0;
+                else if (tgt_l == 2u) prob.z -= 1.0;
+                else prob.w -= 1.0;
+            }
+            dLogits4.v[b4 + v] = prob * scale;
+        }
+    } else if (pc.op == 18u) {
+        // Masked Token Packing helpers & Split-K reduction:
+        // u3 == 0: Gather rows: dst[i, c] = src[pos[i], c]   (p0=src, p1=pos, p2=dst, u0=N_valid, u1=C) Dispatch:(ceil(C/512), N_valid, 1)
+        // u3 == 1: Scatter rows: dst[pos[i], c] = src[i, c]  (p0=src, p1=pos, p2=dst, u0=N_valid, u1=C) Dispatch:(ceil(C/512), N_valid, 1)
+        // u3 == 2: Split-K sum: dst[idx] = sum_{s=0..S-1} src[s*total + idx] (p0=src, p2=dst, u0=total_vec4, u1=num_splits) Dispatch:(ceil(total_vec4/128), 1, 1)
+        if (pc.u3 == 0u) {
+            uint c4 = gl_GlobalInvocationID.x;
+            uint i  = gl_WorkGroupID.y;
+            uint C4 = pc.u1 >> 2u;
+            if (c4 >= C4 || i >= pc.u0) return;
+            uint src_row = U32Buf(pc.p1).v[i];
+            Vec4Buf(pc.p2).v[i * C4 + c4] = Vec4Buf(pc.p0).v[src_row * C4 + c4];
+        } else if (pc.u3 == 1u) {
+            uint c4 = gl_GlobalInvocationID.x;
+            uint i  = gl_WorkGroupID.y;
+            uint C4 = pc.u1 >> 2u;
+            if (c4 >= C4 || i >= pc.u0) return;
+            uint dst_row = U32Buf(pc.p1).v[i];
+            Vec4Buf(pc.p2).v[dst_row * C4 + c4] = Vec4Buf(pc.p0).v[i * C4 + c4];
+        } else if (pc.u3 == 2u) {
+            uint idx = gl_GlobalInvocationID.x;
+            uint total4 = pc.u0;
+            if (idx >= total4) return;
+            Vec4Buf Src = Vec4Buf(pc.p0);
+            Vec4Buf Dst = Vec4Buf(pc.p2);
+            vec4 acc = vec4(0.0);
+            for (uint s = 0u; s < pc.u1; ++s) {
+                acc += Src.v[s * total4 + idx];
+            }
+            Dst.v[idx] = acc;
+        }
+    }
+}

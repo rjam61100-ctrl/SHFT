@@ -1,0 +1,72 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common_bda.glsl"
+
+// #12 Kernel_Layer_Stats_Dump: Debug statistics dump (mean, max_abs, l2_norm, nan_count)
+// Single workgroup deterministic reduction. Dispatch: (1, 1, 1)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t data_ptr;
+    uint64_t out_ptr;
+    uint count;
+    uint pad0;
+} pc;
+
+shared float sh_sum[16];
+shared float sh_sq[16];
+shared float sh_max[16];
+shared uint  sh_nan[16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    FloatBuf D = FloatBuf(pc.data_ptr);
+
+    float l_sum = 0.0;
+    float l_sq  = 0.0;
+    float l_max = 0.0;
+    uint  l_nan = 0u;
+
+    for (uint i = tid; i < pc.count; i += 256u) {
+        float v = D.v[i];
+        if (isnan(v) || isinf(v)) {
+            l_nan += 1u;
+        } else {
+            l_sum += v;
+            l_sq   = fma(v, v, l_sq);
+            l_max  = max(l_max, abs(v));
+        }
+    }
+
+    float sg_sum = subgroupAdd(l_sum);
+    float sg_sq  = subgroupAdd(l_sq);
+    float sg_max = subgroupMax(l_max);
+    uint  sg_nan = subgroupAdd(l_nan);
+
+    if (subgroupElect()) {
+        sh_sum[gl_SubgroupID] = sg_sum;
+        sh_sq[gl_SubgroupID]  = sg_sq;
+        sh_max[gl_SubgroupID] = sg_max;
+        sh_nan[gl_SubgroupID] = sg_nan;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float t_sum = 0.0, t_sq = 0.0, t_max = 0.0;
+        uint  t_nan = 0u;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            t_sum += sh_sum[i];
+            t_sq  += sh_sq[i];
+            t_max  = max(t_max, sh_max[i]);
+            t_nan += sh_nan[i];
+        }
+        FloatBuf OutF = FloatBuf(pc.out_ptr);
+        U32Buf   OutU = U32Buf(pc.out_ptr);
+        uint valid = (pc.count > t_nan) ? (pc.count - t_nan) : 1u;
+        OutF.v[0] = t_sum / float(valid);
+        OutF.v[1] = t_max;
+        OutF.v[2] = sqrt(max(t_sq, 0.0));
+        OutU.v[3] = t_nan;
+    }
+}

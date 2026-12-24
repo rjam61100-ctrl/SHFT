@@ -1,0 +1,765 @@
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, State};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+struct AppState {
+    active_pid: Arc<Mutex<Option<u32>>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvInfo {
+    pub repo_root: String,
+    pub shft_bin: String,
+    pub shft_found: bool,
+    pub default_model_dir: String,
+    pub default_data_dir: String,
+    pub default_out_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GpuInfo {
+    pub gpu_name: String,
+    pub api_version: String,
+    pub is_uma: bool,
+    pub vram_gib: f64,
+    pub subgroup_size: String,
+    pub coop_matrix: String,
+    pub queues: String,
+    pub raw_output: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TrainConfig {
+    pub shft_bin: String,
+    pub model_dir: String,
+    pub data_dir: String,
+    pub out_dir: String,
+    pub seq_len: u32,
+    pub batch_size: u32,
+    pub grad_accum: u32,
+    pub epochs: u32,
+    pub train_samples: u32,
+    pub val_samples: u32,
+    pub lr: f64,
+    pub prefix_freeze: u32,
+    pub topk_capacity: u32,
+    pub use_fmr_2stage: bool,
+    pub use_topk: bool,
+    pub validate: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LogEvent {
+    level: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MetricEvent {
+    epoch: u32,
+    step: u32,
+    total_steps: u32,
+    stage: String,
+    loss: f64,
+    gnorm: f64,
+    step_sec: f64,
+    tok_per_sec: f64,
+    vram_mib: f64,
+    nan_skip: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EpochSummaryEvent {
+    epoch: u32,
+    avg_train_loss: f64,
+    val_loss: f64,
+    val_ppl: f64,
+    throughput: f64,
+    total_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EvalBeforeEvent {
+    val_loss: f64,
+    val_ppl: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FmrLayerEvent {
+    layer: u32,
+    state: String,
+    rank: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StatusEvent {
+    running: bool,
+    mode: String,
+    exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ProfileMetrics {
+    pub lin_fwd_ms: f64,
+    pub lin_bwd_ms: f64,
+    pub mlp_gemm_ms: f64,
+    pub mlp_tflops: f64,
+    pub delta_fwd_ms: f64,
+    pub delta_bwd_ms: f64,
+    pub lora_bwd_ms: f64,
+    pub full_fwd_ms: f64,
+    pub full_bwd_ms: f64,
+    pub gqa_fwd_ms: f64,
+    pub gqa_bwd_ms: f64,
+    pub lm_head_ms: f64,
+    pub est_s1_ms: f64,
+    pub est_s1_tps: f64,
+    pub est_s2_ms: f64,
+    pub est_s2_tps: f64,
+    pub vram_gib: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LoraExportInfo {
+    pub name: String,
+    pub dir: String,
+    pub has_log: bool,
+    pub log_path: String,
+    pub weights_mb: f64,
+    pub active_layers: u32,
+    pub frozen_layers: u32,
+    pub lora_alpha: f64,
+    pub lora_r_max: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CsvMetricRow {
+    pub epoch: u32,
+    pub step: u32,
+    pub loss: f64,
+    pub grad_norm: f64,
+    pub step_sec: f64,
+    pub tok_per_sec: f64,
+    pub vram_mib: f64,
+    pub stage: String,
+}
+
+fn find_repo_root() -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.clone());
+        if let Some(p) = cwd.parent() {
+            candidates.push(p.to_path_buf());
+            if let Some(gp) = p.parent() {
+                candidates.push(gp.to_path_buf());
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..5 {
+            if let Some(p) = cur {
+                candidates.push(p.clone());
+                cur = p.parent().map(|pp| pp.to_path_buf());
+            }
+        }
+    }
+
+    for c in &candidates {
+        if c.join("CMakeLists.txt").exists() && c.join("shaders").exists() {
+            return c.clone();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn find_shft_binary(root: &Path) -> (String, bool) {
+    let exe_name = if cfg!(windows) { "shft.exe" } else { "shft" };
+    let candidates = [
+        root.join("build").join(exe_name),
+        root.join("build").join("Release").join(exe_name),
+        root.join(exe_name),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return (c.to_string_lossy().replace('\\', "/"), true);
+        }
+    }
+    (root.join("build").join(exe_name).to_string_lossy().replace('\\', "/"), false)
+}
+
+fn find_default_hf_model() -> String {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    if !home.is_empty() {
+        let snap_root = PathBuf::from(&home)
+            .join(".cache/huggingface/hub/models--Qwen--Qwen3.5-4B-Base/snapshots");
+        if let Ok(entries) = fs::read_dir(&snap_root) {
+            for e in entries.flatten() {
+                if e.path().is_dir() {
+                    return e.path().to_string_lossy().replace('\\', "/");
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn new_bg_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[tauri::command]
+fn detect_environment() -> EnvInfo {
+    let root = find_repo_root();
+    let (shft_bin, shft_found) = find_shft_binary(&root);
+    let default_model_dir = find_default_hf_model();
+    let default_data_dir = root.join("data_qwen35").to_string_lossy().replace('\\', "/");
+    let default_out_dir = root.join("outputs_ft_studio").to_string_lossy().replace('\\', "/");
+    EnvInfo {
+        repo_root: root.to_string_lossy().replace('\\', "/"),
+        shft_bin,
+        shft_found,
+        default_model_dir,
+        default_data_dir,
+        default_out_dir,
+    }
+}
+
+#[tauri::command]
+fn probe_gpu(shft_bin: String) -> Result<GpuInfo, String> {
+    let root = find_repo_root();
+    let out = new_bg_command(&shft_bin)
+        .arg("probe")
+        .current_dir(&root)
+        .output()
+        .map_err(|e| format!("Failed to launch {}: {}", shft_bin, e))?;
+
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut info = GpuInfo {
+        gpu_name: "Unknown Vulkan GPU".into(),
+        api_version: "1.3".into(),
+        is_uma: false,
+        vram_gib: 0.0,
+        subgroup_size: "32".into(),
+        coop_matrix: "Unknown".into(),
+        queues: "Compute".into(),
+        raw_output: text.clone(),
+    };
+
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("GPU:") {
+            info.gpu_name = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("API Version:") {
+            info.api_version = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("Unified Memory (UMA):") {
+            info.is_uma = v.trim().starts_with("YES");
+        } else if let Some(v) = t.strip_prefix("DEVICE_LOCAL Heap:") {
+            if let Some(num) = v.trim().split_whitespace().next() {
+                if let Ok(g) = num.parse::<f64>() {
+                    info.vram_gib = g;
+                }
+            }
+        } else if let Some(v) = t.strip_prefix("Subgroup Size:") {
+            info.subgroup_size = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("Cooperative Matrix (FP16->FP32 Acc):") {
+            info.coop_matrix = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("Queues:") {
+            info.queues = v.trim().to_string();
+        }
+    }
+
+    Ok(info)
+}
+
+#[tauri::command]
+fn stop_process(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
+    let pid_opt = {
+        let mut guard = state.active_pid.lock().map_err(|_| "Lock poisoned")?;
+        guard.take()
+    };
+    if let Some(pid) = pid_opt {
+        #[cfg(windows)]
+        {
+            let _ = new_bg_command("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .output();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .output();
+        }
+        let _ = app.emit(
+            "shft-log",
+            LogEvent {
+                level: "warn".into(),
+                text: format!("[FT Studio] Process (PID {}) terminated by user.", pid),
+            },
+        );
+        let _ = app.emit(
+            "shft-status",
+            StatusEvent {
+                running: false,
+                mode: "idle".into(),
+                exit_code: Some(-1),
+            },
+        );
+    }
+    Ok(())
+}
+
+fn spawn_streaming_process(
+    app: AppHandle,
+    active_pid: Arc<Mutex<Option<u32>>>,
+    shft_bin: String,
+    args: Vec<String>,
+    mode: String,
+) -> Result<(), String> {
+    {
+        let guard = active_pid.lock().map_err(|_| "Lock poisoned")?;
+        if guard.is_some() {
+            return Err("Another SHFT job is already running. Stop it first.".into());
+        }
+    }
+
+    let root = find_repo_root();
+    let mut cmd = new_bg_command(&shft_bin);
+    cmd.args(&args)
+        .current_dir(&root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {}: {}", shft_bin, e))?;
+    let pid = child.id();
+    {
+        let mut guard = active_pid.lock().map_err(|_| "Lock poisoned")?;
+        *guard = Some(pid);
+    }
+
+    let _ = app.emit(
+        "shft-status",
+        StatusEvent {
+            running: true,
+            mode: mode.clone(),
+            exit_code: None,
+        },
+    );
+    let _ = app.emit(
+        "shft-log",
+        LogEvent {
+            level: "info".into(),
+            text: format!("$ {} {}", shft_bin, args.join(" ")),
+        },
+    );
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let app_err = app.clone();
+    if let Some(se) = stderr {
+        std::thread::spawn(move || {
+            let reader = BufReader::new(se);
+            for line in reader.lines().map_while(Result::ok) {
+                let _ = app_err.emit(
+                    "shft-log",
+                    LogEvent {
+                        level: if line.contains("ERROR") || line.contains("FATAL") {
+                            "err".into()
+                        } else {
+                            "warn".into()
+                        },
+                        text: line,
+                    },
+                );
+            }
+        });
+    }
+
+    std::thread::spawn(move || {
+        let re_step = Regex::new(
+            r"\[E(\d+)\s+Step\s+(\d+)/(\d+)\s+(\S+)\]\s+loss=([0-9.]+)\s+gnorm=([0-9.]+)(\s+\[NAN-SKIP\])?\s+time=([0-9.]+)s\s+\(([0-9.]+)\s+tok/s\)\s+VRAM=([0-9.]+)\s+MiB",
+        )
+        .unwrap();
+        let re_epoch = Regex::new(
+            r">>> Epoch (\d+) Summary: avg_train_loss=([0-9.]+) \| Val Loss=([0-9.]+) \| Val PPL=([0-9.]+) \| Throughput=([0-9.]+) tok/s \| Total=([0-9.]+) s",
+        )
+        .unwrap();
+        let re_before =
+            Regex::new(r"\[Eval BEFORE Fine-Tuning\] Val Loss = ([0-9.]+) \| Val PPL = ([0-9.]+)")
+                .unwrap();
+        let re_fmr = Regex::new(r"Layer (\d+): alpha=[0-9.]+ state=(\S+) rank=(\d+)").unwrap();
+
+        let re_lin = Regex::new(r"LinearAttn Layer.*Fwd=([0-9.]+) ms, Bwd=([0-9.]+) ms").unwrap();
+        let re_mlp =
+            Regex::new(r"MLP 3x GEMM Fwd.*:\s*([0-9.]+) ms \(([0-9.]+) TFLOPS").unwrap();
+        let re_dfwd = Regex::new(r"DeltaNet Recur Fwd:\s*([0-9.]+) ms").unwrap();
+        let re_dbwd = Regex::new(r"DeltaNet Recur Bwd:\s*([0-9.]+) ms").unwrap();
+        let re_lora = Regex::new(r"4x LoRA Bwd.*:\s*([0-9.]+) ms").unwrap();
+        let re_full = Regex::new(r"FullAttn Layer.*Fwd=([0-9.]+) ms, Bwd=([0-9.]+) ms").unwrap();
+        let re_gfwd = Regex::new(r"Zero-Spill GQA Fwd:\s*([0-9.]+) ms").unwrap();
+        let re_gbwd = Regex::new(r"Zero-Spill GQA Bwd:\s*([0-9.]+) ms").unwrap();
+        let re_lm = Regex::new(r"LM Head\+CE.*:\s*([0-9.]+) ms").unwrap();
+        let re_s1 = Regex::new(r"ESTIMATED Stage 1.*:\s*([0-9.]+) ms \(([0-9.]+) tok/s").unwrap();
+        let re_s2 = Regex::new(r"ESTIMATED Stage 2.*:\s*([0-9.]+) ms \(([0-9.]+) tok/s").unwrap();
+        let re_vram = Regex::new(r"DeviceVRAM=([0-9.]+) GiB").unwrap();
+
+        let mut prof = ProfileMetrics::default();
+        let mut has_prof = false;
+
+        if let Some(so) = stdout {
+            let reader = BufReader::new(so);
+            for line in reader.lines().map_while(Result::ok) {
+                let level = if line.contains("PASS") || line.contains("Exported") || line.contains(">>> Epoch") {
+                    "success"
+                } else if line.contains("FATAL") || line.contains("Failed") {
+                    "err"
+                } else {
+                    "info"
+                };
+                let _ = app.emit(
+                    "shft-log",
+                    LogEvent {
+                        level: level.into(),
+                        text: line.clone(),
+                    },
+                );
+
+                if let Some(c) = re_step.captures(&line) {
+                    let _ = app.emit(
+                        "shft-metric",
+                        MetricEvent {
+                            epoch: c[1].parse().unwrap_or(0),
+                            step: c[2].parse().unwrap_or(0),
+                            total_steps: c[3].parse().unwrap_or(1),
+                            stage: c[4].to_string(),
+                            loss: c[5].parse().unwrap_or(0.0),
+                            gnorm: c[6].parse().unwrap_or(0.0),
+                            nan_skip: c.get(7).is_some(),
+                            step_sec: c[8].parse().unwrap_or(0.0),
+                            tok_per_sec: c[9].parse().unwrap_or(0.0),
+                            vram_mib: c[10].parse().unwrap_or(0.0),
+                        },
+                    );
+                } else if let Some(c) = re_epoch.captures(&line) {
+                    let _ = app.emit(
+                        "shft-epoch",
+                        EpochSummaryEvent {
+                            epoch: c[1].parse().unwrap_or(0),
+                            avg_train_loss: c[2].parse().unwrap_or(0.0),
+                            val_loss: c[3].parse().unwrap_or(0.0),
+                            val_ppl: c[4].parse().unwrap_or(0.0),
+                            throughput: c[5].parse().unwrap_or(0.0),
+                            total_sec: c[6].parse().unwrap_or(0.0),
+                        },
+                    );
+                } else if let Some(c) = re_before.captures(&line) {
+                    let _ = app.emit(
+                        "shft-eval-before",
+                        EvalBeforeEvent {
+                            val_loss: c[1].parse().unwrap_or(0.0),
+                            val_ppl: c[2].parse().unwrap_or(0.0),
+                        },
+                    );
+                } else if let Some(c) = re_fmr.captures(&line) {
+                    let _ = app.emit(
+                        "shft-fmr-layer",
+                        FmrLayerEvent {
+                            layer: c[1].parse().unwrap_or(0),
+                            state: c[2].to_string(),
+                            rank: c[3].parse().unwrap_or(0),
+                        },
+                    );
+                }
+
+                // Profile metrics extraction
+                if let Some(c) = re_vram.captures(&line) {
+                    prof.vram_gib = c[1].parse().unwrap_or(0.0);
+                }
+                if let Some(c) = re_lin.captures(&line) {
+                    prof.lin_fwd_ms = c[1].parse().unwrap_or(0.0);
+                    prof.lin_bwd_ms = c[2].parse().unwrap_or(0.0);
+                    has_prof = true;
+                }
+                if let Some(c) = re_mlp.captures(&line) {
+                    prof.mlp_gemm_ms = c[1].parse().unwrap_or(0.0);
+                    prof.mlp_tflops = c[2].parse().unwrap_or(0.0);
+                }
+                if let Some(c) = re_dfwd.captures(&line) {
+                    prof.delta_fwd_ms = c[1].parse().unwrap_or(0.0);
+                }
+                if let Some(c) = re_dbwd.captures(&line) {
+                    prof.delta_bwd_ms = c[1].parse().unwrap_or(0.0);
+                }
+                if let Some(c) = re_lora.captures(&line) {
+                    prof.lora_bwd_ms = c[1].parse().unwrap_or(0.0);
+                }
+                if let Some(c) = re_full.captures(&line) {
+                    prof.full_fwd_ms = c[1].parse().unwrap_or(0.0);
+                    prof.full_bwd_ms = c[2].parse().unwrap_or(0.0);
+                }
+                if let Some(c) = re_gfwd.captures(&line) {
+                    prof.gqa_fwd_ms = c[1].parse().unwrap_or(0.0);
+                }
+                if let Some(c) = re_gbwd.captures(&line) {
+                    prof.gqa_bwd_ms = c[1].parse().unwrap_or(0.0);
+                }
+                if let Some(c) = re_lm.captures(&line) {
+                    prof.lm_head_ms = c[1].parse().unwrap_or(0.0);
+                }
+                if let Some(c) = re_s1.captures(&line) {
+                    prof.est_s1_ms = c[1].parse().unwrap_or(0.0);
+                    prof.est_s1_tps = c[2].parse().unwrap_or(0.0);
+                }
+                if let Some(c) = re_s2.captures(&line) {
+                    prof.est_s2_ms = c[1].parse().unwrap_or(0.0);
+                    prof.est_s2_tps = c[2].parse().unwrap_or(0.0);
+                    if has_prof {
+                        let _ = app.emit("shft-profile", prof.clone());
+                    }
+                }
+            }
+        }
+
+        let status = child.wait().ok();
+        let code = status.and_then(|s| s.code());
+        if let Ok(mut guard) = active_pid.lock() {
+            if *guard == Some(pid) {
+                *guard = None;
+            }
+        }
+        let _ = app.emit(
+            "shft-status",
+            StatusEvent {
+                running: false,
+                mode,
+                exit_code: code,
+            },
+        );
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+fn start_training(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cfg: TrainConfig,
+) -> Result<(), String> {
+    let mut args = vec![
+        "qwen35-train".to_string(),
+        "--seq".into(),
+        cfg.seq_len.to_string(),
+        "--batch".into(),
+        cfg.batch_size.to_string(),
+        "--accum".into(),
+        cfg.grad_accum.to_string(),
+        "--epochs".into(),
+        cfg.epochs.to_string(),
+        "--train-samples".into(),
+        cfg.train_samples.to_string(),
+        "--val-samples".into(),
+        cfg.val_samples.to_string(),
+        "--lr".into(),
+        format!("{:.2e}", cfg.lr),
+        "--prefix-freeze".into(),
+        cfg.prefix_freeze.to_string(),
+        "--topk".into(),
+        cfg.topk_capacity.to_string(),
+        "--data".into(),
+        cfg.data_dir,
+        "--out".into(),
+        cfg.out_dir,
+    ];
+    if !cfg.model_dir.trim().is_empty() {
+        args.push("--model".into());
+        args.push(cfg.model_dir);
+    }
+    if !cfg.use_fmr_2stage {
+        args.push("--no-freeze".into());
+    }
+    if !cfg.use_topk {
+        args.push("--no-topk".into());
+    }
+    if cfg.validate {
+        args.push("--validate".into());
+    }
+
+    spawn_streaming_process(
+        app,
+        state.active_pid.clone(),
+        cfg.shft_bin,
+        args,
+        "train".into(),
+    )
+}
+
+#[tauri::command]
+fn run_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    shft_bin: String,
+    model_dir: String,
+    seq_len: u32,
+    batch_size: u32,
+) -> Result<(), String> {
+    let mut args = vec![
+        "qwen35-profile".to_string(),
+        "--seq".into(),
+        seq_len.to_string(),
+        "--batch".into(),
+        batch_size.to_string(),
+    ];
+    if !model_dir.trim().is_empty() {
+        args.push("--model".into());
+        args.push(model_dir);
+    }
+    spawn_streaming_process(app, state.active_pid.clone(), shft_bin, args, "profile".into())
+}
+
+#[tauri::command]
+fn run_verify(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    shft_bin: String,
+    validate: bool,
+) -> Result<(), String> {
+    let mut args = vec!["verify".to_string()];
+    if validate {
+        args.push("--validate".into());
+    }
+    spawn_streaming_process(app, state.active_pid.clone(), shft_bin, args, "verify".into())
+}
+
+#[tauri::command]
+fn list_lora_exports() -> Vec<LoraExportInfo> {
+    let root = find_repo_root();
+    let mut res = Vec::new();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return res;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let manifest_path = p.join("lora_manifest.json");
+        if !manifest_path.exists() {
+            continue;
+        }
+        let weights_path = p.join("lora_weights.bin");
+        let log_path = p.join("train_log.csv");
+        let weights_mb = fs::metadata(&weights_path)
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+
+        let mut active_layers = 0u32;
+        let mut frozen_layers = 0u32;
+        let mut lora_alpha = 32.0;
+        let mut lora_r_max = 16u32;
+
+        if let Ok(raw) = fs::read_to_string(&manifest_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                lora_alpha = v.get("lora_alpha").and_then(|x| x.as_f64()).unwrap_or(32.0);
+                lora_r_max = v.get("lora_r_max").and_then(|x| x.as_u64()).unwrap_or(16) as u32;
+                if let Some(arr) = v.get("layers").and_then(|x| x.as_array()) {
+                    for ly in arr {
+                        let r = ly.get("final_rank").and_then(|x| x.as_u64()).unwrap_or(0);
+                        if r > 0 {
+                            active_layers += 1;
+                        } else {
+                            frozen_layers += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        res.push(LoraExportInfo {
+            name: e.file_name().to_string_lossy().to_string(),
+            dir: p.to_string_lossy().replace('\\', "/"),
+            has_log: log_path.exists(),
+            log_path: log_path.to_string_lossy().replace('\\', "/"),
+            weights_mb,
+            active_layers,
+            frozen_layers,
+            lora_alpha,
+            lora_r_max,
+        });
+    }
+    res.sort_by(|a, b| a.name.cmp(&b.name));
+    res
+}
+
+#[tauri::command]
+fn read_train_log(csv_path: String) -> Result<Vec<CsvMetricRow>, String> {
+    let raw = fs::read_to_string(&csv_path)
+        .map_err(|e| format!("Failed to read {}: {}", csv_path, e))?;
+    let mut rows = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        if idx == 0 || line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(',').collect();
+        if parts.len() >= 8 {
+            rows.push(CsvMetricRow {
+                epoch: parts[0].parse().unwrap_or(0),
+                step: parts[1].parse().unwrap_or(0),
+                loss: parts[2].parse().unwrap_or(0.0),
+                grad_norm: parts[3].parse().unwrap_or(0.0),
+                step_sec: parts[4].parse().unwrap_or(0.0),
+                tok_per_sec: parts[5].parse().unwrap_or(0.0),
+                vram_mib: parts[6].parse().unwrap_or(0.0),
+                stage: parts[7].to_string(),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(AppState {
+            active_pid: Arc::new(Mutex::new(None)),
+        })
+        .invoke_handler(tauri::generate_handler![
+            detect_environment,
+            probe_gpu,
+            start_training,
+            stop_process,
+            run_profile,
+            run_verify,
+            list_lora_exports,
+            read_train_log,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running FT Studio");
+}

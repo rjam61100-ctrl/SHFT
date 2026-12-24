@@ -1,0 +1,60 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common_bda.glsl"
+
+// #10 Kernel_Grad_Reduce_Pass2: Single-Workgroup Deterministic Final Reduction
+// Computes global_norm and clip_scale without atomicAdd(float), fully cross-vendor deterministic.
+// Dispatch: (1, 1, 1), local_size = (256, 1, 1)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t partial_ptr;
+    uint64_t nan_flag_ptr;
+    uint64_t out_norm_ptr;
+    uint total_partials;
+    float max_grad_norm;
+    float grad_scale;
+    uint pad0;
+} pc;
+
+shared float sh_sum[16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    FloatBuf P = FloatBuf(pc.partial_ptr);
+
+    float s = 0.0;
+    for (uint i = tid; i < pc.total_partials; i += 256u) {
+        s += P.v[i];
+    }
+
+    float sg = subgroupAdd(s);
+    if (subgroupElect()) {
+        sh_sum[gl_SubgroupID] = sg;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float total_sq = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            total_sq += sh_sum[i];
+        }
+        U32Buf NanFlag = U32Buf(pc.nan_flag_ptr);
+        FloatBuf Out   = FloatBuf(pc.out_norm_ptr);
+
+        float gnorm = sqrt(max(total_sq, 0.0)) * pc.grad_scale;
+        if (isnan(gnorm) || isinf(gnorm)) {
+            NanFlag.v[0] = 1u;
+            Out.v[0] = 0.0;
+            Out.v[1] = 0.0;
+        } else {
+            float clip = pc.grad_scale;
+            if (pc.max_grad_norm > 0.0 && gnorm > pc.max_grad_norm) {
+                clip = pc.grad_scale * (pc.max_grad_norm / (gnorm + 1e-6));
+            }
+            Out.v[0] = gnorm;
+            Out.v[1] = clip;
+        }
+    }
+}

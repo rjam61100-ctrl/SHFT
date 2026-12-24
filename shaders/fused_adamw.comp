@@ -1,0 +1,136 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common_bda.glsl"
+
+// #11 Kernel_Fused_AdamW: Zero-Sync NaN/Inf Skip + Fused Decoupled AdamW + Grad Zeroing
+// mode 0: FP32 Master + FP32 Moment State (m, v)
+// mode 1: FP32 Master + 8-bit Quantized Moment State (INTERLEAVED 68 bytes per 64-elem group:
+//         bytes [0..63] = int8/uint8 quantized values, bytes [64..67] = fp32 scale)
+//         Interleaved layout is rank-shrinking invariant (safe across Adaptive-Rank Stage 2!).
+// Dispatch: (ceil(count / 256), 1, 1), local_size = (256, 1, 1)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t param_ptr;
+    uint64_t grad_ptr;
+    uint64_t m_ptr;
+    uint64_t v_ptr;
+    uint64_t norm_ptr;
+    uint64_t nan_flag_ptr;
+    uint count;
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float weight_decay;
+    float bc1;
+    float bc2;
+    uint mode;
+    uint zero_grad;
+} pc;
+
+shared float sh_m[256];
+shared float sh_v[256];
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint has_nan = (pc.nan_flag_ptr != 0ul) ? U32Buf(pc.nan_flag_ptr).v[0] : 0u;
+
+    FloatBuf Param = FloatBuf(pc.param_ptr);
+    FloatBuf Grad  = FloatBuf(pc.grad_ptr);
+
+    if (has_nan != 0u) {
+        if (idx < pc.count && pc.zero_grad != 0u) {
+            Grad.v[idx] = 0.0;
+        }
+        return;
+    }
+
+    float clip_scale = (pc.norm_ptr != 0ul) ? FloatBuf(pc.norm_ptr).v[1] : 1.0;
+
+    if (pc.mode == 0u) {
+        if (idx >= pc.count) return;
+        FloatBuf M = FloatBuf(pc.m_ptr);
+        FloatBuf V = FloatBuf(pc.v_ptr);
+
+        float g = Grad.v[idx] * clip_scale;
+        float m = pc.beta1 * M.v[idx] + (1.0 - pc.beta1) * g;
+        float v = pc.beta2 * V.v[idx] + (1.0 - pc.beta2) * g * g;
+        M.v[idx] = m;
+        V.v[idx] = v;
+
+        float m_hat = m / pc.bc1;
+        float v_hat = v / pc.bc2;
+        float p = Param.v[idx];
+        p = p * (1.0 - pc.lr * pc.weight_decay) - pc.lr * m_hat / (sqrt(max(v_hat, 0.0)) + pc.eps);
+        Param.v[idx] = p;
+
+        if (pc.zero_grad != 0u) {
+            Grad.v[idx] = 0.0;
+        }
+    } else {
+        // Interleaved 8-bit group-quantized AdamW state: 68 bytes per 64-element group
+        // Group g starts at byte offset g * 68: [0..63] = quantized values, [64..67] = fp32 scale
+        uint g_idx = idx >> 6u;
+        uint in_g  = idx & 63u;
+        uint local_grp = tid >> 6u; // 0..3
+
+        uint64_t m_grp_addr = pc.m_ptr + uint64_t(g_idx) * 68ul;
+        uint64_t v_grp_addr = pc.v_ptr + uint64_t(g_idx) * 68ul;
+
+        I8Buf    M_q  = I8Buf(m_grp_addr);
+        FloatBuf M_sc = FloatBuf(m_grp_addr + 64ul);
+        U8Buf    V_q  = U8Buf(v_grp_addr);
+        FloatBuf V_sc = FloatBuf(v_grp_addr + 64ul);
+
+        float m_new = 0.0;
+        float v_new = 0.0;
+
+        if (idx < pc.count) {
+            float m_old = float(M_q.v[in_g]) * M_sc.v[0];
+            float v_old = float(V_q.v[in_g]) * V_sc.v[0];
+            float g = Grad.v[idx] * clip_scale;
+            m_new = pc.beta1 * m_old + (1.0 - pc.beta1) * g;
+            v_new = pc.beta2 * v_old + (1.0 - pc.beta2) * g * g;
+
+            float m_hat = m_new / pc.bc1;
+            float v_hat = v_new / pc.bc2;
+            float p = Param.v[idx];
+            p = p * (1.0 - pc.lr * pc.weight_decay) - pc.lr * m_hat / (sqrt(max(v_hat, 0.0)) + pc.eps);
+            Param.v[idx] = p;
+
+            if (pc.zero_grad != 0u) {
+                Grad.v[idx] = 0.0;
+            }
+        }
+
+        sh_m[tid] = m_new;
+        sh_v[tid] = v_new;
+        barrier();
+
+        uint base_t = local_grp * 64u;
+        float max_m = 0.0;
+        float max_v = 0.0;
+        for (uint k = 0u; k < 64u; ++k) {
+            max_m = max(max_m, abs(sh_m[base_t + k]));
+            max_v = max(max_v, sh_v[base_t + k]);
+        }
+
+        float sc_m = max(max_m / 127.0, 1e-12);
+        float sc_v = max(max_v / 255.0, 1e-12);
+
+        if (idx < pc.count) {
+            int qm = clamp(int(round(m_new / sc_m)), -127, 127);
+            int qv = clamp(int(round(v_new / sc_v)), 0, 255);
+            M_q.v[in_g] = int8_t(qm);
+            V_q.v[in_g] = uint8_t(qv);
+            if (in_g == 0u) {
+                M_sc.v[0] = sc_m;
+                V_sc.v[0] = sc_v;
+            }
+        }
+    }
+}

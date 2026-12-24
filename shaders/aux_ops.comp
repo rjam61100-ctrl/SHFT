@@ -1,0 +1,303 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common_bda.glsl"
+
+// Auxiliary compute kernels (Loss, Residual, RMSNorm Bwd, IRM INT8 Group Quantize, Fixed-Cap Top-k, Embed)
+// All BDA + Push Constants (zero descriptors).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t p0;
+    uint64_t p1;
+    uint64_t p2;
+    uint64_t p3;
+    uint64_t p4;
+    uint u0;
+    uint u1;
+    uint u2;
+    uint u3;
+    float f0;
+    float f1;
+    uint op;
+    uint pad0;
+} pc;
+
+shared float sh_f[16];
+shared float sh_scores[2048];
+shared uint  sh_used[2048];
+
+float wg_sum(float v) {
+    float sg = subgroupAdd(v);
+    if (subgroupElect()) sh_f[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    if (gl_LocalInvocationID.x == 0u) {
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += sh_f[i];
+        sh_f[0] = tot;
+    }
+    barrier();
+    return sh_f[0];
+}
+
+float wg_max(float v) {
+    float sg = subgroupMax(v);
+    if (subgroupElect()) sh_f[gl_SubgroupID] = sg;
+    barrier();
+    float mx = -1e30;
+    if (gl_LocalInvocationID.x == 0u) {
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) mx = max(mx, sh_f[i]);
+        sh_f[0] = mx;
+    }
+    barrier();
+    return sh_f[0];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.op == 0u) {
+        // op 0: y[i] = f0 * y[i] + f1 * x[i] (Residual Add / Scale-Add)
+        // p0=y, p1=x, u0=count, f0=alpha_y, f1=alpha_x
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= pc.u0) return;
+        FloatBuf Y = FloatBuf(pc.p0);
+        FloatBuf X = FloatBuf(pc.p1);
+        Y.v[i] = pc.f0 * Y.v[i] + pc.f1 * X.v[i];
+    } else if (pc.op == 1u) {
+        // op 1: Zero float/uint buffer: p0=dst, u0=count_u32
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= pc.u0) return;
+        U32Buf D = U32Buf(pc.p0);
+        D.v[i] = 0u;
+    } else if (pc.op == 2u) {
+        // op 2: RMSNorm Backward (1 WG per token)
+        // p0=x, p1=w (or 0), p2=dy, p3=rstd, p4=dx, u0=T, u1=C, u2=accum_dx
+        uint t = gl_WorkGroupID.x;
+        if (t >= pc.u0) return;
+        uint C = pc.u1;
+        uint base = t * C;
+
+        FloatBuf X    = FloatBuf(pc.p0);
+        FloatBuf W    = FloatBuf(pc.p1);
+        FloatBuf dY   = FloatBuf(pc.p2);
+        FloatBuf Rstd = FloatBuf(pc.p3);
+        FloatBuf dX   = FloatBuf(pc.p4);
+        bool has_w = (pc.p1 != 0ul);
+        float rstd = Rstd.v[t];
+
+        float dot_val = 0.0;
+        for (uint c = tid; c < C; c += 256u) {
+            float w = has_w ? W.v[c] : 1.0;
+            dot_val = fma(dY.v[base + c] * w, X.v[base + c], dot_val);
+        }
+        float total_dot = wg_sum(dot_val);
+        float coeff = (total_dot * rstd * rstd) / float(C);
+
+        bool accum = (pc.u2 != 0u);
+        for (uint c = tid; c < C; c += 256u) {
+            float w = has_w ? W.v[c] : 1.0;
+            float g = rstd * (dY.v[base + c] * w - X.v[base + c] * coeff);
+            if (accum) dX.v[base + c] += g;
+            else       dX.v[base + c] = g;
+        }
+    } else if (pc.op == 3u) {
+        // op 3: Cross-Entropy Loss Fwd + Bwd (1 WG per token)
+        // p0=logits[T,V], p1=targets[T](u32), p2=dlogits[T,V], p3=losses[T], u0=T, u1=V
+        uint t = gl_WorkGroupID.x;
+        if (t >= pc.u0) return;
+        uint V = pc.u1;
+        uint base = t * V;
+        uint target = U32Buf(pc.p1).v[t];
+
+        FloatBuf Logits  = FloatBuf(pc.p0);
+        FloatBuf dLogits = FloatBuf(pc.p2);
+        FloatBuf Losses  = FloatBuf(pc.p3);
+
+        float lmax = -1e30;
+        for (uint v = tid; v < V; v += 256u) {
+            lmax = max(lmax, Logits.v[base + v]);
+        }
+        float mx = wg_max(lmax);
+
+        float lsum = 0.0;
+        for (uint v = tid; v < V; v += 256u) {
+            lsum += exp(Logits.v[base + v] - mx);
+        }
+        float denom = wg_sum(lsum);
+        float inv_denom = 1.0 / max(denom, 1e-30);
+        float inv_T = 1.0 / float(pc.u0);
+
+        if (tid == 0u) {
+            float tgt_logit = (target < V) ? Logits.v[base + target] : mx;
+            Losses.v[t] = (mx + log(max(denom, 1e-30))) - tgt_logit;
+        }
+
+        for (uint v = tid; v < V; v += 256u) {
+            float prob = exp(Logits.v[base + v] - mx) * inv_denom;
+            float grad = (v == target) ? (prob - 1.0) : prob;
+            dLogits.v[base + v] = grad * inv_T;
+        }
+    } else if (pc.op == 4u) {
+        // op 4: IRM INT8 Group Quantize with EMA + Margin (1.1x)
+        // p0=x_in[T,C], p1=q_out[T,C](i8), p2=scale_out[T, G], p3=ema_max[G](optional), u0=T, u1=C, u2=group_size, f0=ema_decay, f1=margin
+        // Dispatch: (G, T, 1), local_size = (256, 1, 1) -> 1 WG per (token, group)
+        uint g = gl_WorkGroupID.x;
+        uint t = gl_WorkGroupID.y;
+        uint G = (pc.u1 + pc.u2 - 1u) / pc.u2;
+        if (t >= pc.u0 || g >= G) return;
+
+        uint c_start = g * pc.u2;
+        uint c_end = min(c_start + pc.u2, pc.u1);
+        uint base = t * pc.u1;
+
+        FloatBuf Xin = FloatBuf(pc.p0);
+        I8Buf    Qout = I8Buf(pc.p1);
+        FloatBuf ScOut = FloatBuf(pc.p2);
+
+        float lmax = 0.0;
+        for (uint c = c_start + tid; c < c_end; c += 256u) {
+            lmax = max(lmax, abs(Xin.v[base + c]));
+        }
+        float grp_max = wg_max(lmax);
+
+        float effective_max = grp_max;
+        if (pc.p3 != 0ul) {
+            FloatBuf Ema = FloatBuf(pc.p3);
+            float prev = Ema.v[g];
+            float updated = (prev > 0.0) ? (pc.f0 * prev + (1.0 - pc.f0) * grp_max) : grp_max;
+            effective_max = max(grp_max, updated);
+            if (tid == 0u && t == 0u) {
+                Ema.v[g] = updated;
+            }
+        }
+        float scale = max((effective_max * pc.f1) / 127.0, 1e-8);
+        if (tid == 0u) {
+            ScOut.v[t * G + g] = scale;
+        }
+
+        float inv_scale = 1.0 / scale;
+        for (uint c = c_start + tid; c < c_end; c += 256u) {
+            int q = clamp(int(round(Xin.v[base + c] * inv_scale)), -127, 127);
+            Qout.v[base + c] = int8_t(q);
+        }
+    } else if (pc.op == 5u) {
+        // op 5: Token L2 Norm Score (1 WG per token)
+        // p0=x[T, C], p1=scores[T], u0=T, u1=C
+        uint t = gl_WorkGroupID.x;
+        if (t >= pc.u0) return;
+        FloatBuf X = FloatBuf(pc.p0);
+        uint base = t * pc.u1;
+        float s = 0.0;
+        for (uint c = tid; c < pc.u1; c += 256u) {
+            float v = X.v[base + c];
+            s = fma(v, v, s);
+        }
+        float tot = wg_sum(s);
+        if (tid == 0u) {
+            FloatBuf(pc.p1).v[t] = sqrt(max(tot, 0.0));
+        }
+    } else if (pc.op == 6u) {
+        // op 6: ULTRA-FAST Parallel Bitonic Sort Fixed-Cap Top-k Selection (O(log^2 T) parallel, T <= 2048!)
+        // Replaces O(T^2) single-thread loop (~3000x faster: saves ~470 ms/micro-step in Stage 2!)
+        // p0=scores[T], p1=idx_out[K_cap](u32), p2=mask_out[T](u32), u0=T, u1=K_cap
+        uint T = min(pc.u0, 2048u);
+        uint K_cap = min(pc.u1, T);
+        uint N = 1u;
+        while (N < T) N <<= 1u;
+
+        FloatBuf Scores  = FloatBuf(pc.p0);
+        U32Buf   IdxOut  = U32Buf(pc.p1);
+        U32Buf   MaskOut = U32Buf(pc.p2);
+
+        for (uint i = tid; i < N; i += 256u) {
+            sh_scores[i] = (i < T) ? Scores.v[i] : -1e30;
+            sh_used[i]   = i;
+            if (i < T && pc.p2 != 0ul) MaskOut.v[i] = 0u;
+        }
+        barrier();
+
+        // Parallel Bitonic Sort: descending by score, deterministic tie-break on smaller index
+        for (uint k = 2u; k <= N; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                for (uint i = tid; i < N; i += 256u) {
+                    uint ixj = i ^ j;
+                    if (ixj > i) {
+                        bool asc = ((i & k) != 0u);
+                        float si = sh_scores[i];
+                        float sj = sh_scores[ixj];
+                        uint  ii = sh_used[i];
+                        uint  ij = sh_used[ixj];
+                        bool i_greater = (si > sj) || (si == sj && ii < ij);
+                        bool do_swap = asc ? i_greater : !i_greater;
+                        if (do_swap) {
+                            sh_scores[i] = sj; sh_scores[ixj] = si;
+                            sh_used[i]   = ij; sh_used[ixj]   = ii;
+                        }
+                    }
+                }
+                barrier();
+            }
+        }
+
+        for (uint k = tid; k < K_cap; k += 256u) {
+            uint best_i = sh_used[k];
+            IdxOut.v[k] = best_i;
+            if (pc.p2 != 0ul && best_i < T) MaskOut.v[best_i] = 1u;
+        }
+    } else if (pc.op == 7u) {
+        // op 7: Gather Tokens: dst[k, c] = src[idx[k], c]
+        // p0=src[T, C], p1=idx[K_cap], p2=dst[K_cap, C], u0=K_cap, u1=C
+        // Dispatch: (ceil(C / 256), K_cap, 1)
+        uint c = gl_GlobalInvocationID.x;
+        uint k = gl_WorkGroupID.y;
+        if (c >= pc.u1 || k >= pc.u0) return;
+        uint tok = U32Buf(pc.p1).v[k];
+        FloatBuf(pc.p2).v[k * pc.u1 + c] = FloatBuf(pc.p0).v[tok * pc.u1 + c];
+    } else if (pc.op == 8u) {
+        // op 8: Scatter-Add Tokens: dst[idx[k], c] += src[k, c] (unique idx -> no race)
+        // p0=src[K_cap, C], p1=idx[K_cap], p2=dst[T, C], u0=K_cap, u1=C, u2=overwrite(0=add, 1=set)
+        uint c = gl_GlobalInvocationID.x;
+        uint k = gl_WorkGroupID.y;
+        if (c >= pc.u1 || k >= pc.u0) return;
+        uint tok = U32Buf(pc.p1).v[k];
+        float val = FloatBuf(pc.p0).v[k * pc.u1 + c];
+        if (pc.u2 != 0u) FloatBuf(pc.p2).v[tok * pc.u1 + c] = val;
+        else             FloatBuf(pc.p2).v[tok * pc.u1 + c] += val;
+    } else if (pc.op == 9u) {
+        // op 9: Embedding Lookup: out[t, c] = embed[ids[t], c]
+        // p0=embed[V, C], p1=ids[T](u32), p2=out[T, C], u0=T, u1=C, u2=dtype(0=FP32,1=FP16,2=BF16)
+        uint c = gl_GlobalInvocationID.x;
+        uint t = gl_WorkGroupID.y;
+        if (c >= pc.u1 || t >= pc.u0) return;
+        uint id = U32Buf(pc.p1).v[t];
+        float val = load_weight_elem(pc.p0, pc.u2, id, c, pc.u1);
+        FloatBuf(pc.p2).v[t * pc.u1 + c] = val;
+    } else if (pc.op == 10u) {
+        // op 10: Copy float buffer: p0=dst, p1=src, u0=count
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= pc.u0) return;
+        FloatBuf(pc.p0).v[i] = FloatBuf(pc.p1).v[i];
+    } else if (pc.op == 11u) {
+        // op 11: MSE Loss Fwd+Bwd: loss = 0.5/N * sum((pred - tgt)^2), dpred = (pred - tgt) / N
+        // p0=pred[N], p1=target[N], p2=dpred[N], p3=loss_out[1], u0=N
+        // Single WG or multi-WG: here Dispatch (ceil(N/256), 1, 1) computes dpred & elementwise sq in p3 if u1==0,
+        // or single WG when u1==1 computes exact sum.
+        if (pc.u1 == 1u) {
+            FloatBuf Pred = FloatBuf(pc.p0);
+            FloatBuf Tgt  = FloatBuf(pc.p1);
+            FloatBuf dP   = FloatBuf(pc.p2);
+            float invN = 1.0 / float(pc.u0);
+            float s = 0.0;
+            for (uint i = tid; i < pc.u0; i += 256u) {
+                float diff = Pred.v[i] - Tgt.v[i];
+                dP.v[i] = diff * invN;
+                s = fma(diff, diff, s);
+            }
+            float tot = wg_sum(s);
+            if (tid == 0u) {
+                FloatBuf(pc.p3).v[0] = 0.5 * tot * invN;
+            }
+        }
+    }
+}

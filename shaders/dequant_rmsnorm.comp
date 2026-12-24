@@ -1,0 +1,83 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common_bda.glsl"
+
+// #5 Kernel_Dequant_RMSNorm: Fused IRM INT8 Group Dequantization + Next-Layer Input RMSNorm (1-pass)
+// Reads q_in[T, C] (int8) + scale[T, C/group_size] (fp32), dequantizes on the fly,
+// optionally writes raw_out[T, C] (residual stream), and computes RMSNorm -> y_ptr[T, C].
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t q_in_ptr;
+    uint64_t scale_ptr;
+    uint64_t w_ptr;
+    uint64_t y_ptr;
+    uint64_t raw_out_ptr;
+    uint64_t rstd_ptr;
+    uint T;
+    uint C;
+    uint group_size;
+    float eps;
+} pc;
+
+shared float sh_sum[16];
+
+float wg_reduce_sum(float val) {
+    float sg = subgroupAdd(val);
+    if (subgroupElect()) {
+        sh_sum[gl_SubgroupID] = sg;
+    }
+    barrier();
+    float total = 0.0;
+    if (gl_LocalInvocationID.x == 0u) {
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            total += sh_sum[i];
+        }
+        sh_sum[0] = total;
+    }
+    barrier();
+    return sh_sum[0];
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= pc.T) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    I8Buf    QIn   = I8Buf(pc.q_in_ptr);
+    FloatBuf Scale = FloatBuf(pc.scale_ptr);
+    FloatBuf W     = FloatBuf(pc.w_ptr);
+    FloatBuf Y     = FloatBuf(pc.y_ptr);
+
+    uint groups_per_tok = (pc.C + pc.group_size - 1u) / pc.group_size;
+    uint base = t * pc.C;
+    uint sc_base = t * groups_per_tok;
+
+    float s = 0.0;
+    bool write_raw = (pc.raw_out_ptr != 0ul);
+    FloatBuf Raw = FloatBuf(pc.raw_out_ptr);
+
+    for (uint c = tid; c < pc.C; c += 256u) {
+        uint g = c / pc.group_size;
+        float v = float(QIn.v[base + c]) * Scale.v[sc_base + g];
+        if (write_raw) {
+            Raw.v[base + c] = v;
+        }
+        s = fma(v, v, s);
+    }
+
+    float sum_sq = wg_reduce_sum(s);
+    float rstd = inversesqrt(sum_sq / float(pc.C) + pc.eps);
+    if (tid == 0u && pc.rstd_ptr != 0ul) {
+        FloatBuf(pc.rstd_ptr).v[t] = rstd;
+    }
+
+    bool has_w = (pc.w_ptr != 0ul);
+    for (uint c = tid; c < pc.C; c += 256u) {
+        uint g = c / pc.group_size;
+        float v = float(QIn.v[base + c]) * Scale.v[sc_base + g];
+        float w = has_w ? W.v[c] : 1.0;
+        Y.v[base + c] = v * rstd * w;
+    }
+}

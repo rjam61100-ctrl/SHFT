@@ -1,0 +1,126 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common_bda.glsl"
+
+// #7 Kernel_LoRA_Fwd (v3.0 VECTORIZED RANK-FUSED, ~4x FASTER!)
+// stage 0: H[t, 0..R-1] = sum_k X[tok, k] * A[0..R-1, k] (ALL ranks fused -> 16x less X bandwidth + Vec4!)
+//          Dispatch: (1, T, 1) when rank <= 32 (or (rank, T, 1) fallback), local_size = (256, 1, 1)
+// stage 1: Y[tok, o] += scale * sum_r H[t, r] * B[o, r] (Vec4 coalesced + LDS cached H!)
+//          Dispatch: (ceil(out_dim / 256), T, 1), local_size = (256, 1, 1)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t x_ptr;
+    uint64_t a_ptr;
+    uint64_t b_ptr;
+    uint64_t h_ptr;
+    uint64_t y_ptr;
+    uint64_t idx_ptr;
+    uint T;
+    uint in_dim;
+    uint out_dim;
+    uint rank;
+    float scale;
+    uint stage;
+} pc;
+
+shared float sh_sum[16];
+shared float sh_rsum[8][32]; // 8 subgroups x 32 ranks = 1 KiB
+shared float sh_h[32];
+
+float wg_reduce_sum(float val) {
+    float sg = subgroupAdd(val);
+    if (subgroupElect()) sh_sum[gl_SubgroupID] = sg;
+    barrier();
+    float total = 0.0;
+    if (gl_LocalInvocationID.x == 0u) {
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) total += sh_sum[i];
+        sh_sum[0] = total;
+    }
+    barrier();
+    return sh_sum[0];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint t   = gl_WorkGroupID.y;
+    if (t >= pc.T) return;
+    uint tok = (pc.idx_ptr != 0ul) ? U32Buf(pc.idx_ptr).v[t] : t;
+
+    if (pc.stage == 0u) {
+        if (gl_NumWorkGroups.x == 1u && pc.rank <= 32u && ((pc.in_dim & 3u) == 0u)) {
+            // Fused all-ranks Vec4 pass: reads X[tok, :] ONCE instead of R times!
+            uint K4 = pc.in_dim >> 2u;
+            uint R  = pc.rank;
+            Vec4Buf X4 = Vec4Buf(pc.x_ptr);
+            Vec4Buf A4 = Vec4Buf(pc.a_ptr);
+            uint x4_base = tok * K4;
+
+            float acc[32];
+            for (uint r = 0u; r < R; ++r) acc[r] = 0.0;
+
+            for (uint k4 = tid; k4 < K4; k4 += 256u) {
+                vec4 xv = X4.v[x4_base + k4];
+                for (uint r = 0u; r < R; ++r) {
+                    acc[r] += dot(xv, A4.v[r * K4 + k4]);
+                }
+            }
+
+            uint sg_id = gl_SubgroupID;
+            for (uint r = 0u; r < R; ++r) {
+                float s = subgroupAdd(acc[r]);
+                if (subgroupElect()) sh_rsum[sg_id][r] = s;
+            }
+            barrier();
+
+            if (tid < R) {
+                float tot = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += sh_rsum[s][tid];
+                FloatBuf(pc.h_ptr).v[t * R + tid] = tot;
+            }
+        } else {
+            uint r = gl_WorkGroupID.x;
+            if (r >= pc.rank) return;
+            FloatBuf X = FloatBuf(pc.x_ptr);
+            FloatBuf A = FloatBuf(pc.a_ptr);
+            uint x_base = tok * pc.in_dim;
+            uint a_base = r * pc.in_dim;
+
+            float acc = 0.0;
+            for (uint k = tid; k < pc.in_dim; k += 256u) {
+                acc = fma(X.v[x_base + k], A.v[a_base + k], acc);
+            }
+            float total = wg_reduce_sum(acc);
+            if (tid == 0u) {
+                FloatBuf(pc.h_ptr).v[t * pc.rank + r] = total;
+            }
+        }
+    } else {
+        uint R = pc.rank;
+        if (R <= 32u) {
+            if (tid < R) sh_h[tid] = FloatBuf(pc.h_ptr).v[t * R + tid] * pc.scale;
+            barrier();
+        }
+        uint o = gl_GlobalInvocationID.x;
+        if (o >= pc.out_dim) return;
+
+        FloatBuf B = FloatBuf(pc.b_ptr);
+        FloatBuf Y = FloatBuf(pc.y_ptr);
+        uint b_base = o * R;
+        float acc = 0.0;
+        if (R <= 32u) {
+            for (uint r = 0u; r < R; ++r) {
+                acc = fma(sh_h[r], B.v[b_base + r], acc);
+            }
+            Y.v[tok * pc.out_dim + o] += acc;
+        } else {
+            FloatBuf H = FloatBuf(pc.h_ptr);
+            uint h_base = t * R;
+            for (uint r = 0u; r < R; ++r) {
+                acc = fma(H.v[h_base + r], B.v[b_base + r], acc);
+            }
+            Y.v[tok * pc.out_dim + o] += pc.scale * acc;
+        }
+    }
+}

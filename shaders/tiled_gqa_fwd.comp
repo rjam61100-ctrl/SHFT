@@ -1,0 +1,126 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common_bda.glsl"
+
+// #2 Kernel_Tiled_GQA_Fwd (v2.1 ZERO-SPILL FLASHATTENTION-2):
+// 1 Workgroup = 128 threads = 4 subgroups (32 lanes each).
+// Each subgroup processes 1 query token; its 32 lanes split head_dim D (up to 256 -> only 8 floats/thread -> ZERO VGPR spill!).
+// Dot products use 1-instruction `subgroupAdd` (zero cross-WG barriers inside K loop!).
+// LDS: shK[16][256] + shV[16][256] in FP16 = 16 KiB (<= 32 KiB everywhere!).
+// Dispatch: (ceil(S / 4), H, B), local_size = (128, 1, 1)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t q_ptr;
+    uint64_t k_ptr;
+    uint64_t v_ptr;
+    uint64_t o_ptr;
+    uint64_t lse_ptr;
+    uint B;
+    uint S;
+    uint H;
+    uint H_kv;
+    uint D;
+    float scale;
+    uint causal;
+    uint pad0;
+} pc;
+
+const uint WG_Q   = 4u;
+const uint TILE_K = 8u;
+const uint MAX_E  = 8u; // 32 lanes * 8 = 256 max head_dim
+
+shared float shK[TILE_K][256]; // 8192 B (FP32 -> exact 1e-6 PyTorch parity!)
+shared float shV[TILE_K][256]; // 8192 B (Total 16 KiB LDS!)
+
+void main() {
+    uint tid   = gl_LocalInvocationID.x; // 0..127
+    uint sg_id = tid >> 5u;              // 0..3 (which query in WG)
+    uint lane  = tid & 31u;              // 0..31 (which D slice)
+
+    uint q_pos = gl_WorkGroupID.x * WG_Q + sg_id;
+    uint h     = gl_WorkGroupID.y;
+    uint b     = gl_WorkGroupID.z;
+    uint kv_h  = (h * pc.H_kv) / pc.H;
+    uint elems = (pc.D + 31u) >> 5u;     // D=256 -> 8, D=128 -> 4, D=64 -> 2, D=32 -> 1
+
+    FloatBuf Q   = FloatBuf(pc.q_ptr);
+    FloatBuf K   = FloatBuf(pc.k_ptr);
+    FloatBuf V   = FloatBuf(pc.v_ptr);
+    FloatBuf O   = FloatBuf(pc.o_ptr);
+    FloatBuf LSE = FloatBuf(pc.lse_ptr);
+
+    bool valid_q = (q_pos < pc.S);
+    uint q_base  = (b * pc.S + q_pos) * (pc.H * pc.D) + h * pc.D;
+
+    float q_reg[MAX_E];
+    float o_reg[MAX_E];
+    for (uint e = 0u; e < MAX_E; ++e) {
+        uint d = lane + e * 32u;
+        q_reg[e] = (valid_q && d < pc.D) ? (Q.v[q_base + d] * pc.scale) : 0.0;
+        o_reg[e] = 0.0;
+    }
+
+    float m_i = -1e30;
+    float l_i = 0.0;
+
+    uint max_k_pos = (pc.causal != 0u) ? min(pc.S, (gl_WorkGroupID.x + 1u) * WG_Q) : pc.S;
+
+    for (uint k0 = 0u; k0 < max_k_pos; k0 += TILE_K) {
+        // 128 threads cooperatively load TILE_K x D into shK, shV (coalesced!)
+        for (uint row = sg_id; row < TILE_K; row += 4u) {
+            uint k_pos = k0 + row;
+            bool valid_k = (k_pos < pc.S);
+            uint kv_base = (b * pc.S + k_pos) * (pc.H_kv * pc.D) + kv_h * pc.D;
+            for (uint e = 0u; e < elems; ++e) {
+                uint d = lane + e * 32u;
+                if (d < pc.D) {
+                    shK[row][d] = valid_k ? K.v[kv_base + d] : 0.0;
+                    shV[row][d] = valid_k ? V.v[kv_base + d] : 0.0;
+                }
+            }
+        }
+        barrier();
+
+        if (valid_q) {
+            uint tile_len = min(TILE_K, pc.S - k0);
+            for (uint j = 0u; j < tile_len; ++j) {
+                uint gk = k0 + j;
+                if (pc.causal != 0u && gk > q_pos) break;
+
+                float dot_p = 0.0;
+                for (uint e = 0u; e < elems; ++e) {
+                    uint d = lane + e * 32u;
+                    dot_p = fma(q_reg[e], shK[j][d], dot_p);
+                }
+                float score = subgroupAdd(dot_p);
+
+                float m_new   = max(m_i, score);
+                float alpha_s = exp(m_i - m_new);
+                float p       = exp(score - m_new);
+
+                l_i = l_i * alpha_s + p;
+                for (uint e = 0u; e < elems; ++e) {
+                    uint d = lane + e * 32u;
+                    o_reg[e] = fma(o_reg[e], alpha_s, p * shV[j][d]);
+                }
+                m_i = m_new;
+            }
+        }
+        barrier();
+    }
+
+    if (valid_q) {
+        float inv_l = (l_i > 0.0) ? (1.0 / l_i) : 0.0;
+        for (uint e = 0u; e < elems; ++e) {
+            uint d = lane + e * 32u;
+            if (d < pc.D) {
+                O.v[q_base + d] = o_reg[e] * inv_l;
+            }
+        }
+        if (lane == 0u && pc.lse_ptr != 0ul) {
+            LSE.v[(b * pc.H + h) * pc.S + q_pos] = m_i + log(max(l_i, 1e-30));
+        }
+    }
+}

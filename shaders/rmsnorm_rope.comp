@@ -1,0 +1,136 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common_bda.glsl"
+
+// #4 Kernel_RMSNorm_RoPE: Fused RMSNorm & Rotary Position Embedding (Fwd & Bwd)
+// mode 0: RMSNorm only (1 WG per token, local_size_x = 256)
+// mode 1: RoPE Forward on [T, C] where C = H * head_dim (1 WG per token)
+// mode 2: Fused RMSNorm + RoPE Forward in a single pass (1 WG per token)
+// mode 3: RoPE Backward (inverse rotation, -sin) on [T, C] (1 WG per token)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t x_ptr;
+    uint64_t w_ptr;
+    uint64_t y_ptr;
+    uint64_t rstd_ptr;
+    uint T;
+    uint S;
+    uint C;
+    uint head_dim;
+    float eps;
+    float rope_theta;
+    uint mode;
+    uint pad0;
+} pc;
+
+shared float sh_sum[16];
+
+float wg_reduce_sum(float val) {
+    float sg = subgroupAdd(val);
+    if (subgroupElect()) {
+        sh_sum[gl_SubgroupID] = sg;
+    }
+    barrier();
+    float total = 0.0;
+    if (gl_LocalInvocationID.x == 0u) {
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            total += sh_sum[i];
+        }
+        sh_sum[0] = total;
+    }
+    barrier();
+    return sh_sum[0];
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= pc.T) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    FloatBuf X = FloatBuf(pc.x_ptr);
+    FloatBuf Y = FloatBuf(pc.y_ptr);
+    uint base = t * pc.C;
+
+    if (pc.mode == 0u) {
+        // Pure RMSNorm
+        float s = 0.0;
+        for (uint c = tid; c < pc.C; c += 256u) {
+            float v = X.v[base + c];
+            s = fma(v, v, s);
+        }
+        float sum_sq = wg_reduce_sum(s);
+        float rstd = inversesqrt(sum_sq / float(pc.C) + pc.eps);
+        if (tid == 0u && pc.rstd_ptr != 0ul) {
+            FloatBuf(pc.rstd_ptr).v[t] = rstd;
+        }
+        bool has_w = (pc.w_ptr != 0ul);
+        FloatBuf W = FloatBuf(pc.w_ptr);
+        for (uint c = tid; c < pc.C; c += 256u) {
+            float w = has_w ? W.v[c] : 1.0;
+            Y.v[base + c] = X.v[base + c] * rstd * w;
+        }
+    } else if (pc.mode == 1u || pc.mode == 3u) {
+        // RoPE Forward (mode 1) or Backward (mode 3) in-place or out-of-place
+        // Half-split Llama/Qwen style: pair (d, d + half_d) within each head
+        uint half_d = pc.head_dim >> 1u;
+        uint num_heads = pc.C / pc.head_dim;
+        uint total_pairs = num_heads * half_d;
+        float pos = float(t % pc.S);
+        float sign = (pc.mode == 3u) ? -1.0 : 1.0;
+
+        for (uint p = tid; p < total_pairs; p += 256u) {
+            uint h = p / half_d;
+            uint d = p % half_d;
+            float inv_freq = pow(pc.rope_theta, -float(2u * d) / float(pc.head_dim));
+            float angle = pos * inv_freq;
+            float cs = cos(angle);
+            float sn = sin(angle) * sign;
+
+            uint i0 = base + h * pc.head_dim + d;
+            uint i1 = i0 + half_d;
+            float x0 = X.v[i0];
+            float x1 = X.v[i1];
+            Y.v[i0] = x0 * cs - x1 * sn;
+            Y.v[i1] = x0 * sn + x1 * cs;
+        }
+    } else if (pc.mode == 2u) {
+        // Fused RMSNorm + RoPE Forward in 1 pass
+        float s = 0.0;
+        for (uint c = tid; c < pc.C; c += 256u) {
+            float v = X.v[base + c];
+            s = fma(v, v, s);
+        }
+        float sum_sq = wg_reduce_sum(s);
+        float rstd = inversesqrt(sum_sq / float(pc.C) + pc.eps);
+        if (tid == 0u && pc.rstd_ptr != 0ul) {
+            FloatBuf(pc.rstd_ptr).v[t] = rstd;
+        }
+
+        uint half_d = pc.head_dim >> 1u;
+        uint num_heads = pc.C / pc.head_dim;
+        uint total_pairs = num_heads * half_d;
+        float pos = float(t % pc.S);
+        bool has_w = (pc.w_ptr != 0ul);
+        FloatBuf W = FloatBuf(pc.w_ptr);
+
+        for (uint p = tid; p < total_pairs; p += 256u) {
+            uint h = p / half_d;
+            uint d = p % half_d;
+            float inv_freq = pow(pc.rope_theta, -float(2u * d) / float(pc.head_dim));
+            float angle = pos * inv_freq;
+            float cs = cos(angle);
+            float sn = sin(angle);
+
+            uint c0 = h * pc.head_dim + d;
+            uint c1 = c0 + half_d;
+            float w0 = has_w ? W.v[c0] : 1.0;
+            float w1 = has_w ? W.v[c1] : 1.0;
+            float x0 = X.v[base + c0] * rstd * w0;
+            float x1 = X.v[base + c1] * rstd * w1;
+            Y.v[base + c0] = x0 * cs - x1 * sn;
+            Y.v[base + c1] = x0 * sn + x1 * cs;
+        }
+    }
+}

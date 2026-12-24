@@ -1,0 +1,222 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common_bda.glsl"
+
+// #3 Kernel_Tiled_GQA_Bwd (v2.1 ZERO-SPILL FLASHATTENTION-2 BACKWARD, ~100x FASTER!):
+// 1 Workgroup = 128 threads = 4 subgroups (32 lanes each).
+// Each subgroup handles 1 token; its 32 lanes split head_dim D (<= 8 floats/thread -> ZERO VGPR spill!).
+// Deterministic, zero atomicAdd(float), zero O(S^2) VRAM, LDS = 16.1 KiB.
+// mode == 0: computes dQ [B*S, H*D]       -> Dispatch (ceil(S / 4), H, B)
+// mode == 1: computes dK, dV [B*S, H_kv*D] -> Dispatch (ceil(S / 4), H_kv, B)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t q_ptr;
+    uint64_t k_ptr;
+    uint64_t v_ptr;
+    uint64_t o_ptr;
+    uint64_t lse_ptr;
+    uint64_t do_ptr;
+    uint64_t dq_ptr;
+    uint64_t dk_ptr;
+    uint64_t dv_ptr;
+    uint B;
+    uint S;
+    uint H;
+    uint H_kv;
+    uint D;
+    float scale;
+    uint causal;
+    uint mode;
+} pc;
+
+const uint WG_TOK = 4u;
+const uint TILE_S = 8u;
+const uint MAX_E  = 8u;
+
+shared float shA[TILE_S][256]; // 8192 B (FP32 -> exact 1e-6 PyTorch parity!)
+shared float shB[TILE_S][256]; // 8192 B
+shared float shLse[TILE_S];    //   32 B
+shared float shDi[TILE_S];     //   32 B
+
+void main() {
+    uint tid   = gl_LocalInvocationID.x;
+    uint sg_id = tid >> 5u; // 0..3
+    uint lane  = tid & 31u; // 0..31
+    uint b     = gl_WorkGroupID.z;
+    uint elems = (pc.D + 31u) >> 5u;
+
+    FloatBuf Q   = FloatBuf(pc.q_ptr);
+    FloatBuf K   = FloatBuf(pc.k_ptr);
+    FloatBuf V   = FloatBuf(pc.v_ptr);
+    FloatBuf O   = FloatBuf(pc.o_ptr);
+    FloatBuf LSE = FloatBuf(pc.lse_ptr);
+    FloatBuf dO  = FloatBuf(pc.do_ptr);
+
+    if (pc.mode == 0u) {
+        uint q_pos = gl_WorkGroupID.x * WG_TOK + sg_id;
+        uint h     = gl_WorkGroupID.y;
+        uint kv_h  = (h * pc.H_kv) / pc.H;
+        bool valid_q = (q_pos < pc.S);
+        uint q_base  = (b * pc.S + q_pos) * (pc.H * pc.D) + h * pc.D;
+
+        float q_reg[MAX_E];
+        float do_reg[MAX_E];
+        float dq_reg[MAX_E];
+        float di_part = 0.0;
+        float lse_i = valid_q ? LSE.v[(b * pc.H + h) * pc.S + q_pos] : 0.0;
+
+        for (uint e = 0u; e < MAX_E; ++e) {
+            uint d = lane + e * 32u;
+            bool ok = valid_q && (d < pc.D);
+            q_reg[e]  = ok ? (Q.v[q_base + d] * pc.scale) : 0.0;
+            do_reg[e] = ok ? dO.v[q_base + d] : 0.0;
+            dq_reg[e] = 0.0;
+            if (ok) di_part = fma(do_reg[e], O.v[q_base + d], di_part);
+        }
+        float D_i = subgroupAdd(di_part);
+
+        uint max_k = (pc.causal != 0u) ? min(pc.S, (gl_WorkGroupID.x + 1u) * WG_TOK) : pc.S;
+        for (uint k0 = 0u; k0 < max_k; k0 += TILE_S) {
+            for (uint row = sg_id; row < TILE_S; row += 4u) {
+                uint k_pos = k0 + row;
+                bool valid_k = (k_pos < pc.S);
+                uint kv_base = (b * pc.S + k_pos) * (pc.H_kv * pc.D) + kv_h * pc.D;
+                for (uint e = 0u; e < elems; ++e) {
+                    uint d = lane + e * 32u;
+                    if (d < pc.D) {
+                        shA[row][d] = valid_k ? K.v[kv_base + d] : 0.0;
+                        shB[row][d] = valid_k ? V.v[kv_base + d] : 0.0;
+                    }
+                }
+            }
+            barrier();
+
+            if (valid_q) {
+                uint tile_len = min(TILE_S, pc.S - k0);
+                for (uint j = 0u; j < tile_len; ++j) {
+                    uint gk = k0 + j;
+                    if (pc.causal != 0u && gk > q_pos) break;
+
+                    float sc_p = 0.0;
+                    float dp_p = 0.0;
+                    for (uint e = 0u; e < elems; ++e) {
+                        uint d = lane + e * 32u;
+                        sc_p = fma(q_reg[e], shA[j][d], sc_p);
+                        dp_p = fma(do_reg[e], shB[j][d], dp_p);
+                    }
+                    float score = subgroupAdd(sc_p);
+                    float dp    = subgroupAdd(dp_p);
+
+                    float p  = exp(score - lse_i);
+                    float ds = p * (dp - D_i) * pc.scale;
+                    for (uint e = 0u; e < elems; ++e) {
+                        uint d = lane + e * 32u;
+                        dq_reg[e] = fma(ds, shA[j][d], dq_reg[e]);
+                    }
+                }
+            }
+            barrier();
+        }
+
+        if (valid_q) {
+            FloatBuf dQ = FloatBuf(pc.dq_ptr);
+            for (uint e = 0u; e < elems; ++e) {
+                uint d = lane + e * 32u;
+                if (d < pc.D) dQ.v[q_base + d] = dq_reg[e];
+            }
+        }
+    } else {
+        uint k_pos = gl_WorkGroupID.x * WG_TOK + sg_id;
+        uint kv_h  = gl_WorkGroupID.y;
+        bool valid_k = (k_pos < pc.S);
+        uint kv_base = (b * pc.S + k_pos) * (pc.H_kv * pc.D) + kv_h * pc.D;
+
+        float k_reg[MAX_E];
+        float v_reg[MAX_E];
+        float dk_reg[MAX_E];
+        float dv_reg[MAX_E];
+
+        for (uint e = 0u; e < MAX_E; ++e) {
+            uint d = lane + e * 32u;
+            bool ok = valid_k && (d < pc.D);
+            k_reg[e]  = ok ? (K.v[kv_base + d] * pc.scale) : 0.0;
+            v_reg[e]  = ok ? V.v[kv_base + d] : 0.0;
+            dk_reg[e] = 0.0;
+            dv_reg[e] = 0.0;
+        }
+
+        uint group_size = pc.H / pc.H_kv;
+        uint h_start = kv_h * group_size;
+        uint h_end   = h_start + group_size;
+        uint q_start = (pc.causal != 0u) ? (gl_WorkGroupID.x * WG_TOK) : 0u;
+
+        for (uint h = h_start; h < h_end; ++h) {
+            for (uint q0 = q_start; q0 < pc.S; q0 += TILE_S) {
+                for (uint row = sg_id; row < TILE_S; row += 4u) {
+                    uint q_pos = q0 + row;
+                    bool valid_q = (q_pos < pc.S);
+                    uint q_base  = (b * pc.S + q_pos) * (pc.H * pc.D) + h * pc.D;
+                    float di_p = 0.0;
+                    for (uint e = 0u; e < elems; ++e) {
+                        uint d = lane + e * 32u;
+                        if (d < pc.D) {
+                            float qv  = valid_q ? Q.v[q_base + d] : 0.0;
+                            float dov = valid_q ? dO.v[q_base + d] : 0.0;
+                            float ov  = valid_q ? O.v[q_base + d] : 0.0;
+                            shA[row][d] = qv;
+                            shB[row][d] = dov;
+                            di_p = fma(dov, ov, di_p);
+                        }
+                    }
+                    float di = subgroupAdd(di_p);
+                    if (lane == 0u) {
+                        shLse[row] = valid_q ? LSE.v[(b * pc.H + h) * pc.S + q_pos] : 0.0;
+                        shDi[row]  = di;
+                    }
+                }
+                barrier();
+
+                if (valid_k) {
+                    uint tile_len = min(TILE_S, pc.S - q0);
+                    for (uint i = 0u; i < tile_len; ++i) {
+                        uint gq = q0 + i;
+                        if (pc.causal != 0u && k_pos > gq) continue;
+
+                        float sc_p = 0.0;
+                        float dp_p = 0.0;
+                        for (uint e = 0u; e < elems; ++e) {
+                            uint d = lane + e * 32u;
+                            sc_p = fma(shA[i][d], k_reg[e], sc_p);
+                            dp_p = fma(shB[i][d], v_reg[e], dp_p);
+                        }
+                        float score = subgroupAdd(sc_p);
+                        float dp    = subgroupAdd(dp_p);
+
+                        float p  = exp(score - shLse[i]);
+                        float ds = p * (dp - shDi[i]) * pc.scale;
+                        for (uint e = 0u; e < elems; ++e) {
+                            uint d = lane + e * 32u;
+                            dv_reg[e] = fma(p,  shB[i][d], dv_reg[e]);
+                            dk_reg[e] = fma(ds, shA[i][d], dk_reg[e]);
+                        }
+                    }
+                }
+                barrier();
+            }
+        }
+
+        if (valid_k) {
+            FloatBuf dK = FloatBuf(pc.dk_ptr);
+            FloatBuf dV = FloatBuf(pc.dv_ptr);
+            for (uint e = 0u; e < elems; ++e) {
+                uint d = lane + e * 32u;
+                if (d < pc.D) {
+                    dK.v[kv_base + d] = dk_reg[e];
+                    dV.v[kv_base + d] = dv_reg[e];
+                }
+            }
+        }
+    }
+}

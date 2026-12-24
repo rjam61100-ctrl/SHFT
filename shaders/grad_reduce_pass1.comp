@@ -1,0 +1,70 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common_bda.glsl"
+
+// #9 Kernel_Grad_Reduce_Pass1: Deterministic per-WG partial sum-of-squares + NaN/Inf/Overflow detection
+// Zero dependence on atomicAdd(float)!
+// Dispatch: (num_wg, 1, 1), local_size = (256, 1, 1)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t grad_ptr;
+    uint64_t partial_ptr;
+    uint64_t nan_flag_ptr;
+    uint count;
+    uint partial_offset;
+    float overflow_thresh;
+    uint pad0;
+} pc;
+
+shared float sh_sum[16];
+shared uint  sh_bad;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid == 0u) sh_bad = 0u;
+    barrier();
+
+    uint wg_id = gl_WorkGroupID.x;
+    uint num_wg = gl_NumWorkGroups.x;
+    uint stride = num_wg * 256u;
+    uint idx = wg_id * 256u + tid;
+
+    FloatBuf G = FloatBuf(pc.grad_ptr);
+
+    float local_sq = 0.0;
+    uint bad = 0u;
+
+    for (uint i = idx; i < pc.count; i += stride) {
+        float g = G.v[i];
+        if (isnan(g) || isinf(g) || abs(g) > pc.overflow_thresh) {
+            bad = 1u;
+        } else {
+            local_sq = fma(g, g, local_sq);
+        }
+    }
+
+    if (bad != 0u) {
+        atomicOr(sh_bad, 1u);
+    }
+
+    float sg = subgroupAdd(local_sq);
+    if (subgroupElect()) {
+        sh_sum[gl_SubgroupID] = sg;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            total += sh_sum[i];
+        }
+        if (sh_bad != 0u || isnan(total) || isinf(total)) {
+            atomicOr(U32Buf(pc.nan_flag_ptr).v[0], 1u);
+            FloatBuf(pc.partial_ptr).v[pc.partial_offset + wg_id] = 0.0;
+        } else {
+            FloatBuf(pc.partial_ptr).v[pc.partial_offset + wg_id] = total;
+        }
+    }
+}
