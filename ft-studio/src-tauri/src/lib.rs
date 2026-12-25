@@ -592,30 +592,177 @@ fn spawn_streaming_process(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalModelInfo {
+    pub name: String,
+    pub path: String,
+    pub shards: u32,
+    pub size_gb: f64,
+    pub has_tokenizer: bool,
+    pub complete: bool,
+    pub missing_shards: Vec<String>,
+}
+
+fn inspect_safetensors_dir(dir: &Path, display_name: Option<String>) -> Option<LocalModelInfo> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let re_shard = Regex::new(r"^(.*)-(\d{5})-of-(\d{5})\.safetensors$").ok()?;
+    let mut total_bytes = 0u64;
+    let mut st_count = 0u32;
+    let mut shard_groups: std::collections::HashMap<(String, u32), std::collections::HashSet<u32>> =
+        std::collections::HashMap::new();
+
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if fname.ends_with(".safetensors") {
+            st_count += 1;
+            total_bytes += fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if let Some(c) = re_shard.captures(fname) {
+                let prefix = c[1].to_string();
+                let idx: u32 = c[2].parse().unwrap_or(0);
+                let tot: u32 = c[3].parse().unwrap_or(0);
+                if tot > 0 && idx > 0 {
+                    shard_groups.entry((prefix, tot)).or_default().insert(idx);
+                }
+            }
+        }
+    }
+    if st_count == 0 {
+        return None;
+    }
+
+    let mut missing = Vec::new();
+    for ((prefix, tot), present) in &shard_groups {
+        for i in 1..=*tot {
+            if !present.contains(&i) {
+                missing.push(format!("{}-{:05}-of-{:05}.safetensors", prefix, i, tot));
+            }
+        }
+    }
+    missing.sort();
+
+    let has_tokenizer = dir.join("tokenizer_config.json").exists() || dir.join("tokenizer.json").exists();
+    let name = display_name.unwrap_or_else(|| {
+        dir.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_string()
+    });
+
+    Some(LocalModelInfo {
+        name,
+        path: dir.to_string_lossy().replace('\\', "/"),
+        shards: st_count,
+        size_gb: (total_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+        has_tokenizer,
+        complete: missing.is_empty(),
+        missing_shards: missing,
+    })
+}
+
+#[tauri::command]
+async fn scan_local_models() -> Vec<LocalModelInfo> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut out = Vec::new();
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_default();
+        if !home.is_empty() {
+            let hub = PathBuf::from(&home).join(".cache/huggingface/hub");
+            if let Ok(entries) = fs::read_dir(&hub) {
+                for e in entries.flatten() {
+                    let fname = e.file_name().to_string_lossy().to_string();
+                    if !fname.starts_with("models--") {
+                        continue;
+                    }
+                    let snaps = e.path().join("snapshots");
+                    if let Ok(s_entries) = fs::read_dir(&snaps) {
+                        for se in s_entries.flatten() {
+                            if let Some(info) = inspect_safetensors_dir(
+                                &se.path(),
+                                Some(fname.trim_start_matches("models--").replace("--", "/")),
+                            ) {
+                                if info.complete {
+                                    out.push(info);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            let aq = a.name.to_lowercase().contains("qwen3.5-4b-base");
+            let bq = b.name.to_lowercase().contains("qwen3.5-4b-base");
+            bq.cmp(&aq).then_with(|| a.name.cmp(&b.name))
+        });
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+fn validate_model_path(path: String) -> Result<LocalModelInfo, String> {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("モデルパスが未入力です。".into());
+    }
+    let p = PathBuf::from(raw);
+    if !p.exists() {
+        return Err(format!("指定されたパスが見つかりません: {}", raw));
+    }
+    if p.is_file() && raw.to_lowercase().ends_with(".gguf") {
+        return Err("GGUF 単体ファイルには未対応です。Safetensors フォルダを指定してください。".into());
+    }
+    let dir = if p.is_file() {
+        p.parent().map(|pp| pp.to_path_buf()).unwrap_or(p)
+    } else {
+        p
+    };
+    let info = inspect_safetensors_dir(&dir, None)
+        .ok_or_else(|| format!("Safetensors ファイルが見つかりません: {}", dir.to_string_lossy()))?;
+    if !info.complete {
+        return Err(format!(
+            "分割モデルが不完全です。不足ファイル: {}",
+            info.missing_shards.join(", ")
+        ));
+    }
+    Ok(info)
+}
+
 #[tauri::command]
 async fn start_training(
     app: AppHandle,
     state: State<'_, AppState>,
     cfg: TrainConfig,
 ) -> Result<(), String> {
-    let model_path = PathBuf::from(cfg.model_dir.trim());
-    if model_path.is_file() && cfg.model_dir.to_lowercase().ends_with(".gguf") {
-        return Err(
-            "現在の qwen35-train エンジンは Safetensors 形式にのみ対応しています。「Safetensors」または「フォルダ」ボタンからモデルを選択してください。"
-                .into(),
-        );
-    }
-    // If a .safetensors shard file is selected, use its parent directory so multi-shard models and tokenizer load cleanly.
-    let resolved_model_dir = if model_path.is_file() && cfg.model_dir.to_lowercase().ends_with(".safetensors") {
-        model_path
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|| cfg.model_dir.clone())
-    } else {
-        cfg.model_dir.clone()
-    };
+    // Unified Pre-Flight Validation (never spawn shft.exe with missing shards or invalid paths!)
+    let validated = validate_model_path(cfg.model_dir.clone())?;
+    let resolved_model_dir = validated.path.clone();
+    let _ = app.emit(
+        "shft-log",
+        LogEvent {
+            level: "success".into(),
+            text: format!(
+                "プリフライト検証 OK: {} ({} シャード / {:.2} GiB)",
+                validated.path, validated.shards, validated.size_gb
+            ),
+        },
+    );
 
     let data_path = PathBuf::from(cfg.data_dir.trim());
+    if !data_path.exists() {
+        return Err(format!("データセットが見つかりません: {}", cfg.data_dir));
+    }
     let mut resolved_data_dir = cfg.data_dir.clone();
 
     // If user selected a .json / .jsonl file, auto-tokenize into <out_dir>/prepared_data first!
@@ -1079,6 +1226,8 @@ pub fn run() {
             prepare_project_dir,
             run_benchmark_script,
             export_adapter_package,
+            scan_local_models,
+            validate_model_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FT Studio");

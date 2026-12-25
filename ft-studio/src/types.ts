@@ -88,6 +88,16 @@ export interface ExportResult {
   message: string;
 }
 
+export interface LocalModelInfo {
+  name: string;
+  path: string;
+  shards: number;
+  size_gb: number;
+  has_tokenizer: boolean;
+  complete: boolean;
+  missing_shards: string[];
+}
+
 export interface BenchmarkModelSummary {
   label: string;
   hf_val_loss: number;

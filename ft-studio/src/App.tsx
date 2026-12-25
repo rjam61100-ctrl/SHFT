@@ -22,6 +22,7 @@ import type {
   EpochSummary,
   ExportResult,
   GpuInfo,
+  LocalModelInfo,
   LogEntry,
   MetricPoint,
   SystemTelemetry,
@@ -63,6 +64,9 @@ export default function App() {
   const [projectName, setProjectName] = useState("qwen35-sft-run");
   const [projectFolder, setProjectFolder] = useState("");
   const [modelPath, setModelPath] = useState("");
+  const [localModels, setLocalModels] = useState<LocalModelInfo[]>([]);
+  const [modelValid, setModelValid] = useState<LocalModelInfo | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
   const [datasetPath, setDatasetPath] = useState("");
   const [contextLen, setContextLen] = useState(512);
   const [epochs, setEpochs] = useState(2);
@@ -113,6 +117,9 @@ export default function App() {
       try {
         const e = await invoke<EnvInfo>("detect_environment");
         setEnv(e);
+        invoke<LocalModelInfo[]>("scan_local_models")
+          .then((list) => setLocalModels(list))
+          .catch(() => {});
         if (e.shft_found) {
           setProbing(true);
           try {
@@ -127,6 +134,33 @@ export default function App() {
       }
     })();
   }, []);
+
+  // Real-time pre-flight check whenever modelPath changes
+  useEffect(() => {
+    const trimmed = modelPath.trim();
+    if (!trimmed) {
+      setModelValid(null);
+      setModelError(null);
+      return;
+    }
+    let active = true;
+    const t = window.setTimeout(async () => {
+      try {
+        const info = await invoke<LocalModelInfo>("validate_model_path", { path: trimmed });
+        if (!active) return;
+        setModelValid(info);
+        setModelError(null);
+      } catch (err) {
+        if (!active) return;
+        setModelValid(null);
+        setModelError(String(err));
+      }
+    }, 200);
+    return () => {
+      active = false;
+      window.clearTimeout(t);
+    };
+  }, [modelPath]);
 
   // Poll real-time telemetry without overlap (async non-blocking backend)
   useEffect(() => {
@@ -506,6 +540,22 @@ export default function App() {
 
                     <div className="field">
                       <label>モデルパス (Safetensors ファイル / フォルダ)</label>
+                      {localModels.length > 0 && (
+                        <select
+                          value={localModels.some((m) => m.path === modelPath) ? modelPath : ""}
+                          onChange={(e) => {
+                            if (e.target.value) setModelPath(e.target.value);
+                          }}
+                          style={{ marginBottom: 6 }}
+                        >
+                          <option value="">検出済みの完全なモデルから選択…</option>
+                          {localModels.map((m) => (
+                            <option key={m.path} value={m.path}>
+                              {m.name} ({m.shards}シャード / {m.size_gb.toFixed(1)} GiB)
+                            </option>
+                          ))}
+                        </select>
+                      )}
                       <div className="input-row">
                         <input
                           type="text"
@@ -521,6 +571,17 @@ export default function App() {
                           <FolderOpen size={14} /> フォルダ
                         </button>
                       </div>
+                      {modelValid && (
+                        <span className="field-hint" style={{ color: "#166534", fontWeight: 600 }}>
+                          ✓ 検証OK: {modelValid.shards}シャード / {modelValid.size_gb.toFixed(2)} GiB
+                          {modelValid.has_tokenizer ? " / トークナイザーあり" : ""}
+                        </span>
+                      )}
+                      {modelError && (
+                        <span className="field-hint" style={{ color: "#991b1b", fontWeight: 600 }}>
+                          ⚠ {modelError}
+                        </span>
+                      )}
                     </div>
 
                     <div className="field">
@@ -675,7 +736,11 @@ export default function App() {
                             <Square size={14} /> 停止
                           </button>
                         ) : (
-                          <button className="btn btn-primary" onClick={handleStart} disabled={preparing}>
+                          <button
+                            className="btn btn-primary"
+                            onClick={handleStart}
+                            disabled={preparing || Boolean(modelError)}
+                          >
                             <Play size={14} /> {preparing ? "準備中…" : "チューニング開始"}
                           </button>
                         )}
