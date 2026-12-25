@@ -107,6 +107,7 @@ struct StatusEvent {
     running: bool,
     mode: String,
     exit_code: Option<i32>,
+    exported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -331,6 +332,7 @@ fn stop_process(state: State<'_, AppState>, app: AppHandle) -> Result<(), String
                 running: false,
                 mode: "idle".into(),
                 exit_code: Some(-1),
+                exported: false,
             },
         );
     }
@@ -373,6 +375,7 @@ fn spawn_streaming_process(
             running: true,
             mode: mode.clone(),
             exit_code: None,
+            exported: false,
         },
     );
     let _ = app.emit(
@@ -436,6 +439,8 @@ fn spawn_streaming_process(
 
         let mut prof = ProfileMetrics::default();
         let mut has_prof = false;
+        let mut saw_export = false;
+        let mut saw_steps = false;
 
         if let Some(so) = stdout {
             let reader = BufReader::new(so);
@@ -455,10 +460,12 @@ fn spawn_streaming_process(
                     },
                 );
                 if line.contains("Exported trained LoRA adapters") {
+                    saw_export = true;
                     let _ = app.emit("shft-exported", true);
                 }
 
                 if let Some(c) = re_step.captures(&line) {
+                    saw_steps = true;
                     let _ = app.emit(
                         "shft-metric",
                         MetricEvent {
@@ -561,12 +568,23 @@ fn spawn_streaming_process(
                 *guard = None;
             }
         }
+        // Fallback: verify exported manifest on disk if --out was passed
+        if !saw_export && mode == "train" {
+            if let Some(pos) = args.iter().position(|a| a == "--out") {
+                if let Some(out_dir) = args.get(pos + 1) {
+                    if PathBuf::from(out_dir).join("lora_manifest.json").exists() {
+                        saw_export = true;
+                    }
+                }
+            }
+        }
         let _ = app.emit(
             "shft-status",
             StatusEvent {
                 running: false,
                 mode,
                 exit_code: code,
+                exported: saw_export || (saw_steps && code == Some(0)),
             },
         );
     });

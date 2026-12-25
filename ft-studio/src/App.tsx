@@ -188,14 +188,14 @@ export default function App() {
         })
       );
       unlisteners.push(
-        await listen<{ running: boolean; mode: string; exit_code: number | null }>("shft-status", (ev) => {
+        await listen<{ running: boolean; mode: string; exit_code: number | null; exported?: boolean }>("shft-status", (ev) => {
           setRunning(ev.payload.running);
           if (ev.payload.running) {
             setPreparing(false);
           }
           if (!ev.payload.running && ev.payload.mode === "train") {
             setPreparing(false);
-            if (ev.payload.exit_code === 0 && exportedRef.current) {
+            if (ev.payload.exit_code === 0 && (ev.payload.exported || exportedRef.current)) {
               setCompletionStage("ask_bench");
               pushLog("success", "チューニングが完了しました。");
             } else if (ev.payload.exit_code === 0) {
