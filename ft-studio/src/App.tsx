@@ -64,7 +64,7 @@ export default function App() {
   const [projectFolder, setProjectFolder] = useState("");
   const [modelPath, setModelPath] = useState("");
   const [datasetPath, setDatasetPath] = useState("");
-  const [contextLen, setContextLen] = useState(2048);
+  const [contextLen, setContextLen] = useState(512);
   const [epochs, setEpochs] = useState(2);
   const [lr, setLr] = useState(0.0002);
 

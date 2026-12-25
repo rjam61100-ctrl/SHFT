@@ -572,11 +572,75 @@ fn spawn_streaming_process(
 }
 
 #[tauri::command]
-fn start_training(
+async fn start_training(
     app: AppHandle,
     state: State<'_, AppState>,
     cfg: TrainConfig,
 ) -> Result<(), String> {
+    let data_path = PathBuf::from(cfg.data_dir.trim());
+    let mut resolved_data_dir = cfg.data_dir.clone();
+
+    // If user selected a .json / .jsonl file, auto-tokenize into <out_dir>/prepared_data first!
+    if data_path.is_file() {
+        let root = find_repo_root();
+        let script = root.join("scripts").join("prepare_dataset_any.py");
+        if !script.exists() {
+            return Err("scripts/prepare_dataset_any.py が見つかりません".into());
+        }
+        let prep_dir = PathBuf::from(cfg.out_dir.trim()).join("prepared_data");
+        let prep_dir_str = prep_dir.to_string_lossy().replace('\\', "/");
+        let _ = app.emit(
+            "shft-log",
+            LogEvent {
+                level: "info".into(),
+                text: format!(
+                    "データセットを自動トークナイズ中: {} (seq={})",
+                    cfg.data_dir, cfg.seq_len
+                ),
+            },
+        );
+        let src_data = cfg.data_dir.clone();
+        let model_dir_c = cfg.model_dir.clone();
+        let seq_s = cfg.seq_len.to_string();
+        let tr_s = cfg.train_samples.to_string();
+        let va_s = cfg.val_samples.to_string();
+        let prep_out = tauri::async_runtime::spawn_blocking(move || {
+            new_bg_command("python")
+                .arg(script)
+                .arg(&src_data)
+                .arg(&model_dir_c)
+                .arg(&prep_dir_str)
+                .arg(&seq_s)
+                .arg(&tr_s)
+                .arg(&va_s)
+                .current_dir(&root)
+                .output()
+                .map_err(|e| format!("トークナイザー起動失敗: {}", e))
+                .and_then(|out| {
+                    if !out.status.success() {
+                        Err(format!(
+                            "データセット変換失敗: {}{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        ))
+                    } else {
+                        Ok((prep_dir_str, String::from_utf8_lossy(&out.stdout).trim().to_string()))
+                    }
+                })
+        })
+        .await
+        .map_err(|e| format!("変換タスクエラー: {}", e))??;
+
+        let _ = app.emit(
+            "shft-log",
+            LogEvent {
+                level: "success".into(),
+                text: prep_out.1,
+            },
+        );
+        resolved_data_dir = prep_out.0;
+    }
+
     let mut args = vec![
         "qwen35-train".to_string(),
         "--seq".into(),
@@ -598,7 +662,7 @@ fn start_training(
         "--topk".into(),
         cfg.topk_capacity.to_string(),
         "--data".into(),
-        cfg.data_dir,
+        resolved_data_dir,
         "--out".into(),
         cfg.out_dir,
     ];
