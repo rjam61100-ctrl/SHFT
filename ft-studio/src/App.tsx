@@ -38,8 +38,8 @@ const EXPORT_FORMATS = [
   { id: "gguf", quant: "Q5_K_M", name: "GGUF Q5_K_M", desc: "高品質量子化（約5.7 bit）" },
   { id: "gguf", quant: "Q6_K", name: "GGUF Q6_K", desc: "高精度（約6.6 bit）" },
   { id: "gguf", quant: "Q8_0", name: "GGUF Q8_0", desc: "ほぼ無劣化（8.0 bit）" },
-  { id: "gguf", quant: "F16", name: "GGUF F16", desc: "半精度フル（16 bit）" },
-  { id: "safetensors", quant: "LoRA_FP32", name: "Safetensors (LoRA)", desc: "差分アダプタのみ" },
+  { id: "gguf", quant: "BF16", name: "GGUF BF16", desc: "統合済みフル精度（BF16）" },
+  { id: "safetensors", quant: "LoRA_FP32", name: "Safetensors (LoRA)", desc: "PEFT互換アダプタのみ" },
   { id: "safetensors", quant: "Merged_BF16", name: "Safetensors (統合済み)", desc: "ベース重みにマージ" },
 ];
 
@@ -98,6 +98,8 @@ export default function App() {
   const [benchResults, setBenchResults] = useState<Record<string, BenchmarkModelSummary> | null>(null);
   const [benchError, setBenchError] = useState<string | null>(null);
   const [selectedExport, setSelectedExport] = useState(0);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [lastOutDir, setLastOutDir] = useState("");
 
@@ -451,6 +453,10 @@ export default function App() {
 
   const handleExport = async () => {
     const fmt = EXPORT_FORMATS[selectedExport];
+    setExporting(true);
+    setExportError(null);
+    setExportResult(null);
+    pushLog("info", `エクスポート開始: ${fmt.name} ...`);
     try {
       const res = await invoke<ExportResult>("export_adapter_package", {
         projectDir: lastOutDir || projectFolder,
@@ -459,9 +465,13 @@ export default function App() {
       });
       setExportResult(res);
       setCompletionStage("exported");
-      pushLog("success", res.message);
+      pushLog("success", `${res.message} -> ${res.output_path}`);
     } catch (err) {
-      pushLog("err", `エクスポートエラー: ${String(err)}`);
+      const msg = String(err);
+      setExportError(msg);
+      pushLog("err", msg);
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -895,10 +905,15 @@ export default function App() {
                           <span className="field-hint">
                             選択中: {EXPORT_FORMATS[selectedExport].name}
                           </span>
-                          <button className="btn btn-dark" onClick={handleExport}>
-                            <Download size={14} /> エクスポートを実行
+                          <button className="btn btn-dark" onClick={handleExport} disabled={exporting}>
+                            <Download size={14} /> {exporting ? "エクスポート中…" : "エクスポートを実行"}
                           </button>
                         </div>
+                        {exportError && (
+                          <div className="alert alert-err" style={{ whiteSpace: "pre-wrap" }}>
+                            {exportError}
+                          </div>
+                        )}
                         {exportResult && (
                           <div className="alert alert-ok">
                             <CheckCircle2 size={16} style={{ flexShrink: 0 }} />

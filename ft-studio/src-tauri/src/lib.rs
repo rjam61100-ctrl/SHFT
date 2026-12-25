@@ -1170,39 +1170,64 @@ fn run_benchmark_script_blocking(out_dir: String, data_dir: String) -> Result<se
 }
 
 #[tauri::command]
-fn export_adapter_package(
+async fn export_adapter_package(
     project_dir: String,
     format: String,
     quant: String,
 ) -> Result<ExportResult, String> {
-    let dir = PathBuf::from(project_dir.trim());
-    if !dir.exists() {
-        return Err(format!("出力先フォルダが存在しません: {}", project_dir));
-    }
-    let export_dir = dir.join("export");
-    fs::create_dir_all(&export_dir).map_err(|e| format!("エクスポート先作成失敗: {}", e))?;
-    let meta = serde_json::json!({
-        "format": format,
-        "quant": quant,
-        "source_dir": project_dir,
-        "manifest": dir.join("lora_manifest.json").to_string_lossy().replace('\\', "/"),
-        "weights": dir.join("lora_weights.bin").to_string_lossy().replace('\\', "/"),
-        "status": "prepared",
-    });
-    let file_name = if format == "gguf" {
-        format!("export_config_{}.json", quant.to_lowercase())
-    } else {
-        format!("export_config_{}.json", format.to_lowercase())
-    };
-    let out_file = export_dir.join(file_name);
-    fs::write(&out_file, serde_json::to_string_pretty(&meta).unwrap_or_default())
-        .map_err(|e| format!("設定書き出し失敗: {}", e))?;
-    Ok(ExportResult {
-        ok: true,
-        format,
-        output_path: out_file.to_string_lossy().replace('\\', "/"),
-        message: format!("エクスポート設定（{}）を保存しました", quant),
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = PathBuf::from(project_dir.trim());
+        if !dir.exists() {
+            return Err(format!("出力先フォルダが存在しません: {}", project_dir));
+        }
+        let root = find_repo_root();
+        let script = root.join("scripts").join("export_model.py");
+        if !script.exists() {
+            return Err("scripts/export_model.py が見つかりません".into());
+        }
+        let out = new_bg_command("python")
+            .arg(script)
+            .arg("--source")
+            .arg(&project_dir)
+            .arg("--format")
+            .arg(&format)
+            .arg("--quant")
+            .arg(&quant)
+            .current_dir(&root)
+            .output()
+            .map_err(|e| format!("エクスポート起動失敗: {}", e))?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        if !out.status.success() {
+            return Err(format!("エクスポート失敗:\n{}{}", stderr, stdout));
+        }
+
+        let mut output_path = dir.join("export").to_string_lossy().replace('\\', "/");
+        let mut size_str = String::new();
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix("EXPORT_OK ") {
+                if let Some(pi) = rest.find("path=") {
+                    let after = &rest[pi + 5..];
+                    let path_part = after.split(" size_mb=").next().unwrap_or(after);
+                    let path_part = path_part.split(" merged=").next().unwrap_or(path_part);
+                    output_path = path_part.trim().replace('\\', "/");
+                }
+                if let Some(si) = rest.find("size_mb=") {
+                    size_str = format!(" ({} MiB)", rest[si + 8..].trim());
+                }
+            }
+        }
+
+        Ok(ExportResult {
+            ok: true,
+            format: format.clone(),
+            output_path,
+            message: format!("{} 形式で実モデルファイルを書き出しました{}", quant, size_str),
+        })
     })
+    .await
+    .map_err(|e| format!("export task error: {}", e))?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
