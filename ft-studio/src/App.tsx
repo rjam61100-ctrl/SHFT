@@ -129,10 +129,13 @@ export default function App() {
     })();
   }, []);
 
-  // Poll real-time telemetry every 2.5s
+  // Poll real-time telemetry without overlap (async non-blocking backend)
   useEffect(() => {
     let active = true;
+    let inFlight = false;
     const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const t = await invoke<SystemTelemetry>("get_system_telemetry");
         if (!active) return;
@@ -143,12 +146,15 @@ export default function App() {
         setTelHistory((prev) => [...prev.slice(-59), { ...t, idx, label }]);
       } catch {
         // ignore transient poll errors
+      } finally {
+        inFlight = false;
       }
     };
-    poll();
-    const id = window.setInterval(poll, 2500);
+    const initTimer = window.setTimeout(poll, 400);
+    const id = window.setInterval(poll, 3500);
     return () => {
       active = false;
+      window.clearTimeout(initTimer);
       window.clearInterval(id);
     };
   }, []);
@@ -914,7 +920,7 @@ export default function App() {
                 <h1 className="page-title">モニター</h1>
                 <p className="page-subtitle">GPU / CPU 負荷・温度・メモリ使用量のリアルタイム監視</p>
               </div>
-              <span className="badge badge-ok">2.5秒間隔で更新</span>
+              <span className="badge badge-ok">3.5秒間隔で更新</span>
             </header>
 
             <div className="stack">

@@ -242,7 +242,13 @@ fn detect_environment() -> EnvInfo {
 }
 
 #[tauri::command]
-fn probe_gpu(shft_bin: String) -> Result<GpuInfo, String> {
+async fn probe_gpu(shft_bin: String) -> Result<GpuInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || probe_gpu_blocking(shft_bin))
+        .await
+        .map_err(|e| format!("probe task error: {}", e))?
+}
+
+fn probe_gpu_blocking(shft_bin: String) -> Result<GpuInfo, String> {
     let root = find_repo_root();
     let out = new_bg_command(&shft_bin)
         .arg("probe")
@@ -762,27 +768,46 @@ pub struct ExportResult {
 }
 
 #[tauri::command]
-fn get_system_telemetry() -> SystemTelemetry {
+async fn get_system_telemetry() -> SystemTelemetry {
+    tauri::async_runtime::spawn_blocking(get_system_telemetry_blocking)
+        .await
+        .unwrap_or_default()
+}
+
+fn get_system_telemetry_blocking() -> SystemTelemetry {
     let mut t = SystemTelemetry::default();
     #[cfg(windows)]
     {
+        // Fast single PowerShell call on a background blocking thread (never blocks UI!).
         let script = r#"
-$cpu = (Get-Counter '\Processor(_Total)\% Processor Time' -ErrorAction SilentlyContinue).CounterSamples.CookedValue
-$gpu = ((Get-Counter '\GPU Engine(*engtype_Compute*)\Utilization Percentage','\GPU Engine(*engtype_3D*)\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Sum).Sum
-$ded = ((Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Max).Maximum
-$shd = ((Get-Counter '\GPU Adapter Memory(*)\Shared Usage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Max).Maximum
-$os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+$ErrorActionPreference = 'SilentlyContinue'
+$cpu = 0.0
+$c1 = Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average
+if ($c1) { $cpu = [double]$c1.Average }
+$os = Get-CimInstance Win32_OperatingSystem
 $ramTot = if ($os) { [double]$os.TotalVisibleMemorySize / 1048576.0 } else { 0.0 }
 $ramFree = if ($os) { [double]$os.FreePhysicalMemory / 1048576.0 } else { 0.0 }
 $ramUsed = [math]::Max(0.0, $ramTot - $ramFree)
+$gpu = 0.0; $ded = 0.0; $shd = 0.0
+$gOut = Get-Counter '\GPU Engine(*engtype_Compute*)\Utilization Percentage' -MaxSamples 1
+if ($gOut) {
+  $gpu = ($gOut.CounterSamples | Measure-Object -Property CookedValue -Sum).Sum
+}
+$mOut = Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage','\GPU Adapter Memory(*)\Shared Usage' -MaxSamples 1
+if ($mOut) {
+  $dMax = ($mOut.CounterSamples | Where-Object { $_.Path -like '*Dedicated Usage*' } | Measure-Object -Property CookedValue -Max).Maximum
+  $sMax = ($mOut.CounterSamples | Where-Object { $_.Path -like '*Shared Usage*' } | Measure-Object -Property CookedValue -Max).Maximum
+  if ($dMax) { $ded = [double]$dMax / 1073741824.0 }
+  if ($sMax) { $shd = [double]$sMax / 1073741824.0 }
+}
 $temp = $null
-$tz = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | Select-Object -First 1
+$tz = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature | Select-Object -First 1
 if ($tz -and $tz.CurrentTemperature -gt 2732) { $temp = [math]::Round(($tz.CurrentTemperature / 10.0) - 273.15, 1) }
 @{
-  cpu = [math]::Round([double]$cpu, 1)
+  cpu = [math]::Round($cpu, 1)
   gpu = [math]::Round([math]::Min(100.0, [double]$gpu), 1)
-  ded = [math]::Round([double]$ded / 1073741824.0, 2)
-  shd = [math]::Round([double]$shd / 1073741824.0, 2)
+  ded = [math]::Round($ded, 2)
+  shd = [math]::Round($shd, 2)
   ramUsed = [math]::Round($ramUsed, 2)
   ramTot = [math]::Round($ramTot, 2)
   temp = $temp
@@ -820,7 +845,13 @@ fn prepare_project_dir(project_dir: String, project_name: String) -> Result<Stri
 }
 
 #[tauri::command]
-fn run_benchmark_script(out_dir: String, data_dir: String) -> Result<serde_json::Value, String> {
+async fn run_benchmark_script(out_dir: String, data_dir: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || run_benchmark_script_blocking(out_dir, data_dir))
+        .await
+        .map_err(|e| format!("benchmark task error: {}", e))?
+}
+
+fn run_benchmark_script_blocking(out_dir: String, data_dir: String) -> Result<serde_json::Value, String> {
     let root = find_repo_root();
     let script = root.join("scripts").join("bench_compare.py");
     if !script.exists() {
