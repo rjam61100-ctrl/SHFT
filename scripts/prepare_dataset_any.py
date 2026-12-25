@@ -56,6 +56,38 @@ def load_records(path):
     return records
 
 
+def resolve_tokenizer_dir(model_dir):
+    if os.path.isdir(model_dir) and (
+        os.path.exists(os.path.join(model_dir, "tokenizer.json"))
+        or os.path.exists(os.path.join(model_dir, "tokenizer_config.json"))
+    ):
+        return model_dir
+    # If user passed a .gguf file, look for a matching local HF snapshot tokenizer
+    base = os.path.basename(model_dir).lower()
+    hub = os.path.expanduser(r"~\.cache\huggingface\hub")
+    if os.path.isdir(hub):
+        candidates = []
+        for name in os.listdir(hub):
+            if not name.startswith("models--"):
+                continue
+            snaps = os.path.join(hub, name, "snapshots")
+            if not os.path.isdir(snaps):
+                continue
+            for rev in os.listdir(snaps):
+                p = os.path.join(snaps, rev)
+                if os.path.exists(os.path.join(p, "tokenizer_config.json")):
+                    candidates.append((name.lower(), p))
+        for key in ("qwen3.5-4b-base", "qwen3.5-4b", "qwen3.5", "qwen"):
+            if key in base:
+                for cname, p in candidates:
+                    if key in cname:
+                        return p
+        for _, p in candidates:
+            if "qwen3.5-4b-base" in p.lower():
+                return p
+    return model_dir
+
+
 def main():
     if len(sys.argv) < 6:
         print("Usage: prepare_dataset_any.py <json_or_jsonl> <model_dir> <out_dir> <seq_len> <num_train> [num_val]")
@@ -69,8 +101,17 @@ def main():
     num_val = int(sys.argv[6]) if len(sys.argv) > 6 else 16
     os.makedirs(out_dir, exist_ok=True)
 
-    print(f"Loading tokenizer from {model_dir} ...", flush=True)
-    tok = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    tok_dir = resolve_tokenizer_dir(model_dir)
+    if os.path.isfile(tok_dir) and tok_dir.lower().endswith(".gguf"):
+        print(
+            "ERROR: .gguf ファイル単体にはトークナイザー設定が含まれていません。"
+            "Safetensors フォルダ（例: ~/.cache/huggingface/hub/models--Qwen--Qwen3.5-4B-Base/snapshots/...）を指定してください。",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    print(f"Loading tokenizer from {tok_dir} ...", flush=True)
+    tok = AutoTokenizer.from_pretrained(tok_dir, local_files_only=True)
     eos_id = tok.eos_token_id if tok.eos_token_id is not None else 248044
 
     records = load_records(src_path)

@@ -580,6 +580,14 @@ async fn start_training(
     state: State<'_, AppState>,
     cfg: TrainConfig,
 ) -> Result<(), String> {
+    let model_path = PathBuf::from(cfg.model_dir.trim());
+    if model_path.is_file() && cfg.model_dir.to_lowercase().ends_with(".gguf") {
+        return Err(
+            "現在の qwen35-train エンジンは Safetensors フォルダ形式にのみ対応しています。「フォルダ」ボタンから Qwen3.5-4B-Base の Safetensors フォルダを選択してください。"
+                .into(),
+        );
+    }
+
     let data_path = PathBuf::from(cfg.data_dir.trim());
     let mut resolved_data_dir = cfg.data_dir.clone();
 
