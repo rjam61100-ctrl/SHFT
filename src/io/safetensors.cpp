@@ -9,6 +9,10 @@
 #include <iostream>
 #include <set>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace shft {
@@ -16,6 +20,20 @@ namespace shft {
 namespace {
 
 fs::path u8_to_path(const std::string& s) {
+#ifdef _WIN32
+    if (s.empty()) return fs::path();
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (wlen <= 0) {
+        cp = CP_ACP;
+        wlen = MultiByteToWideChar(cp, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    }
+    if (wlen > 0) {
+        std::wstring ws(static_cast<size_t>(wlen), L'\0');
+        MultiByteToWideChar(cp, 0, s.data(), static_cast<int>(s.size()), ws.data(), wlen);
+        return fs::path(ws);
+    }
+#endif
     return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
 }
 
