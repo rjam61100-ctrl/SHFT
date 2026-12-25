@@ -107,15 +107,12 @@ export default function App() {
     setLogs((prev) => [...prev.slice(-299), { id, level, text }]);
   };
 
-  // Init env + probe GPU
+  // Init env + probe GPU (keep initial path fields empty so dummy placeholders are shown)
   useEffect(() => {
     (async () => {
       try {
         const e = await invoke<EnvInfo>("detect_environment");
         setEnv(e);
-        setProjectFolder(e.default_out_dir);
-        if (e.default_model_dir) setModelPath(e.default_model_dir);
-        if (e.default_data_dir) setDatasetPath(e.default_data_dir);
         if (e.shft_found) {
           setProbing(true);
           try {
@@ -254,21 +251,26 @@ export default function App() {
     if (epochsDone.length >= 2) {
       const prev = epochsDone[epochsDone.length - 2];
       const cur = epochsDone[epochsDone.length - 1];
-      if (cur.val_loss > prev.val_loss + 0.015 && cur.avg_train_loss < prev.avg_train_loss) {
+      const bestVal = Math.min(...epochsDone.map((e) => e.val_loss));
+      if (
+        cur.val_loss > prev.val_loss + 0.08 &&
+        cur.val_loss > bestVal + 0.10 &&
+        cur.avg_train_loss < prev.avg_train_loss - 0.03
+      ) {
         return `過学習の兆候を検知しました（検証 Loss: ${prev.val_loss.toFixed(4)} → ${cur.val_loss.toFixed(4)} 上昇、学習 Loss: ${prev.avg_train_loss.toFixed(4)} → ${cur.avg_train_loss.toFixed(4)} 低下）。エポック数・学習率の引き下げを検討してください。`;
       }
     }
     if (evalBefore && epochsDone.length >= 1) {
       const latest = epochsDone[epochsDone.length - 1];
-      if (latest.val_loss > evalBefore.val_loss + 0.05) {
+      if (latest.val_loss > evalBefore.val_loss + 0.15) {
         return `過学習の警告：検証 Loss が学習前（${evalBefore.val_loss.toFixed(4)}）より悪化（${latest.val_loss.toFixed(4)}）しています。`;
       }
     }
-    if (metrics.length >= 12) {
+    if (metrics.length >= 16) {
       const early = metrics.slice(0, 4).reduce((a, b) => a + b.loss, 0) / 4;
       const tail = metrics.slice(-4).reduce((a, b) => a + b.loss, 0) / 4;
       const maxGnorm = Math.max(...metrics.slice(-5).map((m) => m.gnorm));
-      if (tail > early * 1.15 && maxGnorm > 5.0) {
+      if (tail > early * 1.35 && maxGnorm > 10.0) {
         return `学習不安定・発散の警告：Loss 上昇および勾配ノルムの増大（${maxGnorm.toFixed(2)}）を検知しました。`;
       }
     }
@@ -329,6 +331,10 @@ export default function App() {
   const handleStart = async () => {
     if (!env?.shft_bin) {
       pushLog("err", "shft バイナリが見つかりません。build を実行してください。");
+      return;
+    }
+    if (!modelPath.trim() || !datasetPath.trim() || !projectFolder.trim()) {
+      pushLog("warn", "プロジェクトフォルダ・モデルパス・データセットを選択してください。");
       return;
     }
     const clampedCtx = Math.max(512, Math.min(262144, Number(contextLen) || 512));
@@ -489,6 +495,7 @@ export default function App() {
                             className="mono-input"
                             value={projectFolder}
                             onChange={(e) => setProjectFolder(e.target.value)}
+                            placeholder="C:/path/to/projects"
                           />
                           <button className="btn" onClick={pickProjectFolder}>
                             <FolderOpen size={14} /> 選択
