@@ -66,51 +66,36 @@ export interface EpochSummary {
   total_sec: number;
 }
 
-export interface FmrLayerState {
-  layer: number;
-  state: "FROZEN" | "PARTIAL" | "ACTIVE" | "IDLE";
-  rank: number;
+export interface SystemTelemetry {
+  gpu_load_pct: number;
+  cpu_load_pct: number;
+  gpu_temp_c: number | null;
+  vram_used_gib: number;
+  vram_shared_gib: number;
+  ram_used_gib: number;
+  ram_total_gib: number;
 }
 
-export interface ProfileMetrics {
-  lin_fwd_ms: number;
-  lin_bwd_ms: number;
-  mlp_gemm_ms: number;
-  mlp_tflops: number;
-  delta_fwd_ms: number;
-  delta_bwd_ms: number;
-  lora_bwd_ms: number;
-  full_fwd_ms: number;
-  full_bwd_ms: number;
-  gqa_fwd_ms: number;
-  gqa_bwd_ms: number;
-  lm_head_ms: number;
-  est_s1_ms: number;
-  est_s1_tps: number;
-  est_s2_ms: number;
-  est_s2_tps: number;
-  vram_gib: number;
+export interface TelemetryPoint extends SystemTelemetry {
+  idx: number;
+  label: string;
 }
 
-export interface LoraExportInfo {
-  name: string;
-  dir: string;
-  has_log: boolean;
-  log_path: string;
-  weights_mb: number;
-  active_layers: number;
-  frozen_layers: number;
-  lora_alpha: number;
-  lora_r_max: number;
+export interface ExportResult {
+  ok: boolean;
+  format: string;
+  output_path: string;
+  message: string;
 }
 
-export interface CsvMetricRow {
-  epoch: number;
-  step: number;
-  loss: number;
-  grad_norm: number;
-  step_sec: number;
-  tok_per_sec: number;
-  vram_mib: number;
-  stage: string;
+export interface BenchmarkModelSummary {
+  label: string;
+  hf_val_loss: number;
+  hf_val_ppl: number;
+  mc_correct: number;
+  mc_total: number;
+  mc_acc_pct: number;
+  clean_stop_count: number;
+  total_prompts: number;
+  avg_gen_tokens: number;
 }

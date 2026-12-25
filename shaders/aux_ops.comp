@@ -299,5 +299,21 @@ void main() {
                 FloatBuf(pc.p3).v[0] = 0.5 * tot * invN;
             }
         }
+    } else if (pc.op == 12u) {
+        // op 12: Vectorized FP32 -> FP16 cast: p0=src_f32, p1=dst_f16, u0=count (multiple of 4)
+        // Dispatch: (ceil((count/4) / 256), 1, 1)
+        uint idx4 = gl_GlobalInvocationID.x;
+        uint n4   = pc.u0 >> 2u;
+        if (idx4 >= n4) return;
+        vec4 v = Vec4Buf(pc.p0).v[idx4];
+        F16Vec4Buf(pc.p1).v[idx4] = f16vec4(v);
+    } else if (pc.op == 13u) {
+        // op 13: Vectorized FP16 -> FP32 cast: p0=src_f16, p1=dst_f32, u0=count (multiple of 4)
+        // Dispatch: (ceil((count/4) / 256), 1, 1)
+        uint idx4 = gl_GlobalInvocationID.x;
+        uint n4   = pc.u0 >> 2u;
+        if (idx4 >= n4) return;
+        f16vec4 h = F16Vec4Buf(pc.p0).v[idx4];
+        Vec4Buf(pc.p1).v[idx4] = vec4(h);
     }
 }

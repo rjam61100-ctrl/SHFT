@@ -86,11 +86,16 @@ void FreezeManagementRouter::lock_stage2() {
         uint32_t k = std::min(cfg_.train.fmr_target_prefix_layers, max_prefix_layers);
         if (k > 0) prefix = static_cast<int32_t>(k - 1u);
     } else {
+        // Dynamic prefix selection: pick the largest prefix 0..l within max_prefix_layers
+        // where mean importance of the prefix stays below tau_high and at least 50% of prefix layers are FROZEN.
+        uint32_t frozen_in_pfx = 0;
+        float alpha_sum = 0.0f;
         for (uint32_t l = 0; l < max_prefix_layers; ++l) {
-            if (layers_[l].state == LayerFreezeState::FROZEN) {
+            alpha_sum += layers_[l].importance_alpha;
+            if (layers_[l].state == LayerFreezeState::FROZEN) ++frozen_in_pfx;
+            float mean_a = alpha_sum / static_cast<float>(l + 1u);
+            if (frozen_in_pfx * 2u >= (l + 1u) && mean_a <= tau_high) {
                 prefix = static_cast<int32_t>(l);
-            } else {
-                break;
             }
         }
     }

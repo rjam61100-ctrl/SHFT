@@ -174,6 +174,8 @@ private:
 
     void cmd_gemm(VkCommandBuffer cb, uint64_t a, uint64_t b, uint64_t c,
                   uint32_t M, uint32_t N, uint32_t K, WeightDType dt, uint32_t flags = 0, uint32_t split_k = 1, float alpha = 1.0f);
+    void cmd_cast_f16(VkCommandBuffer cb, uint64_t src_f32, uint64_t dst_f16, uint32_t elem_count);
+    void cmd_cast_f32(VkCommandBuffer cb, uint64_t src_f16, uint64_t dst_f32, uint32_t elem_count);
     void cmd_qwen35(VkCommandBuffer cb, const PushConstQwen35& pc, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1);
     void cmd_aux(VkCommandBuffer cb, const PushConstAux& pc, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1);
     void cmd_lora_fwd(VkCommandBuffer cb, const Qwen35LoRA& lora, uint32_t rank,
@@ -206,6 +208,8 @@ private:
     StaticArena ws_arena_;
 
     bool using_wmma_ = false;
+    bool use_fp16_act_cache_ = false;
+    uint32_t ckpt_stride_ = CKPT_STRIDE;
     uint32_t B_ = 1;
     uint32_t S_ = 512;
     uint32_t T_ = 512; // Total tokens per micro-step = B_ * S_
@@ -233,6 +237,8 @@ private:
 
     // Transient forward scratch (only live within a single layer's forward/backward)
     BufferSlice x_norm1_tmp_;    // [T, C] (shared across all 32 layers -> saves 320 MB at B=2!)
+    BufferSlice a_f16_tmp_;      // [T, I] fp16 (shared GEMM A-operand cache -> enables fast_f16a everywhere!)
+    BufferSlice gqa_di_buf_;     // [B, H, S] fp32 (precomputed D_i cache -> skips O reads in GQA bwd mode 1!)
     BufferSlice swiglu_tmp_;     // [T, I] (shared across all 32 layers -> saves 1.15 GiB at B=2!)
     BufferSlice qkv_raw_;        // [T, 8192]
     BufferSlice b_raw_;          // [T, 32]

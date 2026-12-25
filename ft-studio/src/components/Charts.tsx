@@ -1,267 +1,110 @@
 import React from "react";
-import { FmrLayerState, MetricPoint } from "../types";
 
 interface LineChartProps {
-  title: string;
-  data: MetricPoint[];
-  valueKey: "loss" | "tok_per_sec" | "gnorm";
-  color: string;
+  data: { x: number; y: number }[];
+  secondary?: { x: number; y: number }[];
+  color?: string;
+  secondaryColor?: string;
   unit?: string;
-  referenceLine?: { value: number; label: string; color: string };
+  height?: number;
+  minY?: number;
+  maxY?: number;
+  label?: string;
+  secondaryLabel?: string;
 }
 
-export const MetricChart: React.FC<LineChartProps> = ({
-  title,
+export const SimpleLineChart: React.FC<LineChartProps> = ({
   data,
-  valueKey,
-  color,
+  secondary,
+  color = "#0050c9",
+  secondaryColor = "#0a0b0d",
   unit = "",
-  referenceLine,
+  height = 170,
+  minY,
+  maxY,
+  label,
+  secondaryLabel,
 }) => {
-  const W = 440;
-  const H = 148;
-  const padL = 44;
-  const padR = 12;
-  const padT = 12;
-  const padB = 22;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
+  if (data.length === 0) {
+    return <div className="chart-empty">データがまだありません</div>;
+  }
 
-  const vals = data.map((d) => d[valueKey]);
-  const latest = vals.length > 0 ? vals[vals.length - 1] : null;
-  const minRaw = vals.length > 0 ? Math.min(...vals) : 0;
-  const maxRaw = vals.length > 0 ? Math.max(...vals) : 1;
-  const refMax = referenceLine ? referenceLine.value : maxRaw;
+  const width = 620;
+  const padL = 48;
+  const padR = 14;
+  const padT = 14;
+  const padB = 26;
+  const innerW = width - padL - padR;
+  const innerH = height - padT - padB;
 
-  const yMin = valueKey === "tok_per_sec" ? 0 : Math.max(0, minRaw * 0.92);
-  const yMax = Math.max(maxRaw, refMax) * 1.08 + 1e-4;
+  const allY = [...data.map((d) => d.y), ...(secondary ? secondary.map((d) => d.y) : [])];
+  const y0 = minY !== undefined ? minY : Math.min(...allY) * 0.95;
+  const y1Raw = maxY !== undefined ? maxY : Math.max(...allY) * 1.05;
+  const y1 = y1Raw <= y0 ? y0 + 1 : y1Raw;
 
-  const toX = (i: number) =>
-    data.length <= 1 ? padL : padL + (i / (data.length - 1)) * plotW;
-  const toY = (v: number) =>
-    padT + plotH - ((v - yMin) / Math.max(yMax - yMin, 1e-6)) * plotH;
+  const x0 = data[0].x;
+  const x1 = data.length > 1 ? data[data.length - 1].x : x0 + 1;
 
-  const points = data.map((d, i) => `${toX(i).toFixed(1)},${toY(d[valueKey]).toFixed(1)}`).join(" ");
-  const areaPoints =
-    data.length > 1
-      ? `${toX(0).toFixed(1)},${(padT + plotH).toFixed(1)} ${points} ${toX(data.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`
-      : "";
+  const sx = (x: number) => padL + ((x - x0) / Math.max(1e-6, x1 - x0)) * innerW;
+  const sy = (y: number) => padT + innerH - ((y - y0) / Math.max(1e-6, y1 - y0)) * innerH;
 
-  // Find Stage 2 transition index
-  const s2Idx = data.findIndex((d) => d.stage.includes("Stage2"));
+  const toPath = (pts: { x: number; y: number }[]) =>
+    pts.map((p, i) => `${i === 0 ? "M" : "L"} ${sx(p.x).toFixed(1)} ${sy(p.y).toFixed(1)}`).join(" ");
 
-  const ticks = [0, 0.5, 1].map((t) => yMin + t * (yMax - yMin));
-  const gradId = `grad-${valueKey}`;
+  const ticks = 4;
+  const yTicks = Array.from({ length: ticks + 1 }, (_, i) => y0 + ((y1 - y0) * i) / ticks);
 
   return (
-    <div className="chart-box">
-      <div className="chart-header">
-        <span>{title}</span>
-        <strong>
-          {latest !== null
-            ? `${valueKey === "tok_per_sec" ? latest.toFixed(1) : latest.toFixed(4)}${unit}`
-            : "—"}
-        </strong>
-      </div>
-      <svg viewBox={`0 0 ${W} ${H}`} width="100%" height="148" style={{ display: "block" }}>
-        <defs>
-          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={color} stopOpacity="0.28" />
-            <stop offset="100%" stopColor={color} stopOpacity="0.01" />
-          </linearGradient>
-        </defs>
-
-        {/* Stage 2 shaded zone */}
-        {s2Idx >= 0 && data.length > 1 && (
-          <rect
-            x={toX(s2Idx)}
-            y={padT}
-            width={Math.max(0, padL + plotW - toX(s2Idx))}
-            height={plotH}
-            fill="rgba(16, 185, 129, 0.06)"
-          />
-        )}
-
-        {/* Horizontal grid */}
-        {ticks.map((tv, idx) => (
-          <g key={idx}>
-            <line
-              x1={padL}
-              y1={toY(tv)}
-              x2={padL + plotW}
-              y2={toY(tv)}
-              stroke="#1e2636"
-              strokeWidth="1"
-            />
-            <text
-              x={padL - 6}
-              y={toY(tv) + 3}
-              textAnchor="end"
-              fill="#64748b"
-              fontSize="9.5"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              {valueKey === "tok_per_sec" ? Math.round(tv) : tv.toFixed(2)}
-            </text>
-          </g>
-        ))}
-
-        {/* Reference line (e.g. 20x target) */}
-        {referenceLine && referenceLine.value <= yMax && (
-          <g>
-            <line
-              x1={padL}
-              y1={toY(referenceLine.value)}
-              x2={padL + plotW}
-              y2={toY(referenceLine.value)}
-              stroke={referenceLine.color}
-              strokeWidth="1"
-              strokeDasharray="4 4"
-            />
-            <text
-              x={padL + plotW - 4}
-              y={toY(referenceLine.value) - 4}
-              textAnchor="end"
-              fill={referenceLine.color}
-              fontSize="9"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              {referenceLine.label}
-            </text>
-          </g>
-        )}
-
-        {/* Stage 2 marker */}
-        {s2Idx >= 0 && data.length > 1 && (
-          <g>
-            <line
-              x1={toX(s2Idx)}
-              y1={padT}
-              x2={toX(s2Idx)}
-              y2={padT + plotH}
-              stroke="#10b981"
-              strokeWidth="1"
-              strokeDasharray="3 3"
-            />
-            <text
-              x={toX(s2Idx) + 4}
-              y={padT + 10}
-              fill="#34d399"
-              fontSize="9"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              Stage 2 IRM
-            </text>
-          </g>
-        )}
-
-        {data.length > 1 && <polygon points={areaPoints} fill={`url(#${gradId})`} />}
-        {data.length > 1 && (
-          <polyline
-            fill="none"
-            stroke={color}
-            strokeWidth="2"
-            strokeLinejoin="round"
-            strokeLinecap="round"
-            points={points}
-          />
-        )}
-        {data.length === 1 && (
-          <circle cx={toX(0)} cy={toY(data[0][valueKey])} r="3.5" fill={color} />
-        )}
-        {data.length === 0 && (
-          <text
-            x={padL + plotW / 2}
-            y={padT + plotH / 2}
-            textAnchor="middle"
-            fill="#475569"
-            fontSize="11"
-            fontFamily="JetBrains Mono, monospace"
-          >
-            Awaiting telemetry...
-          </text>
-        )}
-
-        {/* X axis label */}
-        {data.length > 0 && (
-          <>
-            <text
-              x={padL}
-              y={H - 5}
-              fill="#64748b"
-              fontSize="9.5"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              Step 1
-            </text>
-            <text
-              x={padL + plotW}
-              y={H - 5}
-              textAnchor="end"
-              fill="#64748b"
-              fontSize="9.5"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              Step {data.length}
-            </text>
-          </>
-        )}
-      </svg>
-    </div>
-  );
-};
-
-interface LayerMapProps {
-  layers: FmrLayerState[];
-  previewPrefixFreeze: number;
-  useFmr: boolean;
-  isLiveLocked: boolean;
-}
-
-export const LayerHeatmap: React.FC<LayerMapProps> = ({
-  layers,
-  previewPrefixFreeze,
-  useFmr,
-  isLiveLocked,
-}) => {
-  return (
-    <div>
-      <div className="layer-grid">
-        {Array.from({ length: 32 }, (_, l) => {
-          const isFullAttn = l % 4 === 3;
-          const live = layers.find((x) => x.layer === l);
-          let cls = "active";
-          let rankLabel = "r16";
-
-          if (isLiveLocked && live) {
-            if (live.state === "FROZEN") {
-              cls = "frozen";
-              rankLabel = "skip";
-            } else if (live.state === "PARTIAL") {
-              cls = "partial";
-              rankLabel = `r${live.rank}`;
-            } else {
-              cls = "active";
-              rankLabel = `r${live.rank}`;
-            }
-          } else if (useFmr && l < previewPrefixFreeze) {
-            cls = "frozen";
-            rankLabel = "S2:0";
-          }
-
+    <div className="chart-wrap">
+      {(label || secondaryLabel) && (
+        <div style={{ display: "flex", gap: 14, fontSize: 11, color: "#4b5563", marginBottom: 6 }}>
+          {label && (
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <span style={{ width: 10, height: 2.5, background: color, display: "inline-block" }} />
+              {label}
+            </span>
+          )}
+          {secondaryLabel && (
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <span style={{ width: 10, height: 2.5, background: secondaryColor, display: "inline-block" }} />
+              {secondaryLabel}
+            </span>
+          )}
+        </div>
+      )}
+      <svg viewBox={`0 0 ${width} ${height}`} width="100%" height={height} style={{ display: "block" }}>
+        {yTicks.map((tv, i) => {
+          const py = sy(tv);
           return (
-            <div
-              key={l}
-              className={`layer-cell ${cls}`}
-              title={`Layer ${l} (${isFullAttn ? "Full GQA Attention" : "Gated DeltaNet"}) — ${cls.toUpperCase()} (${rankLabel})`}
-            >
-              <span>L{l}</span>
-              <span className="l-type">{isFullAttn ? "GQA" : "ΔNet"}</span>
-              <span className="l-type">{rankLabel}</span>
-            </div>
+            <g key={i}>
+              <line x1={padL} y1={py} x2={width - padR} y2={py} stroke="#e5e7eb" strokeWidth="1" />
+              <text x={padL - 8} y={py + 4} textAnchor="end" fontSize="10" fill="#6b7280">
+                {tv >= 100 ? tv.toFixed(0) : tv.toFixed(tv >= 10 ? 1 : 2)}
+                {unit}
+              </text>
+            </g>
           );
         })}
-      </div>
+        <path d={toPath(data)} fill="none" stroke={color} strokeWidth="2" strokeLinejoin="round" />
+        {secondary && secondary.length > 0 && (
+          <path
+            d={toPath(secondary)}
+            fill="none"
+            stroke={secondaryColor}
+            strokeWidth="1.8"
+            strokeDasharray="4 3"
+            strokeLinejoin="round"
+          />
+        )}
+        {data.length > 0 && (
+          <circle
+            cx={sx(data[data.length - 1].x)}
+            cy={sy(data[data.length - 1].y)}
+            r="3.2"
+            fill={color}
+          />
+        )}
+      </svg>
     </div>
   );
 };

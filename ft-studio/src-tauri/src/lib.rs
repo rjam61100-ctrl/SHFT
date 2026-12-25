@@ -742,6 +742,146 @@ fn read_train_log(csv_path: String) -> Result<Vec<CsvMetricRow>, String> {
     Ok(rows)
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SystemTelemetry {
+    pub gpu_load_pct: f64,
+    pub cpu_load_pct: f64,
+    pub gpu_temp_c: Option<f64>,
+    pub vram_used_gib: f64,
+    pub vram_shared_gib: f64,
+    pub ram_used_gib: f64,
+    pub ram_total_gib: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportResult {
+    pub ok: bool,
+    pub format: String,
+    pub output_path: String,
+    pub message: String,
+}
+
+#[tauri::command]
+fn get_system_telemetry() -> SystemTelemetry {
+    let mut t = SystemTelemetry::default();
+    #[cfg(windows)]
+    {
+        let script = r#"
+$cpu = (Get-Counter '\Processor(_Total)\% Processor Time' -ErrorAction SilentlyContinue).CounterSamples.CookedValue
+$gpu = ((Get-Counter '\GPU Engine(*engtype_Compute*)\Utilization Percentage','\GPU Engine(*engtype_3D*)\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Sum).Sum
+$ded = ((Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Max).Maximum
+$shd = ((Get-Counter '\GPU Adapter Memory(*)\Shared Usage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Max).Maximum
+$os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+$ramTot = if ($os) { [double]$os.TotalVisibleMemorySize / 1048576.0 } else { 0.0 }
+$ramFree = if ($os) { [double]$os.FreePhysicalMemory / 1048576.0 } else { 0.0 }
+$ramUsed = [math]::Max(0.0, $ramTot - $ramFree)
+$temp = $null
+$tz = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($tz -and $tz.CurrentTemperature -gt 2732) { $temp = [math]::Round(($tz.CurrentTemperature / 10.0) - 273.15, 1) }
+@{
+  cpu = [math]::Round([double]$cpu, 1)
+  gpu = [math]::Round([math]::Min(100.0, [double]$gpu), 1)
+  ded = [math]::Round([double]$ded / 1073741824.0, 2)
+  shd = [math]::Round([double]$shd / 1073741824.0, 2)
+  ramUsed = [math]::Round($ramUsed, 2)
+  ramTot = [math]::Round($ramTot, 2)
+  temp = $temp
+} | ConvertTo-Json -Compress
+"#;
+        if let Ok(out) = new_bg_command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output()
+        {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                t.cpu_load_pct = v.get("cpu").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                t.gpu_load_pct = v.get("gpu").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                t.vram_used_gib = v.get("ded").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                t.vram_shared_gib = v.get("shd").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                t.ram_used_gib = v.get("ramUsed").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                t.ram_total_gib = v.get("ramTot").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                t.gpu_temp_c = v.get("temp").and_then(|x| x.as_f64());
+            }
+        }
+    }
+    t
+}
+
+#[tauri::command]
+fn prepare_project_dir(project_dir: String, project_name: String) -> Result<String, String> {
+    let base = PathBuf::from(project_dir.trim());
+    let name = if project_name.trim().is_empty() {
+        "shft-project".to_string()
+    } else {
+        project_name.trim().to_string()
+    };
+    let full = base.join(name);
+    fs::create_dir_all(&full).map_err(|e| format!("フォルダ作成に失敗: {}", e))?;
+    Ok(full.to_string_lossy().replace('\\', "/"))
+}
+
+#[tauri::command]
+fn run_benchmark_script(out_dir: String, data_dir: String) -> Result<serde_json::Value, String> {
+    let root = find_repo_root();
+    let script = root.join("scripts").join("bench_compare.py");
+    if !script.exists() {
+        return Err("scripts/bench_compare.py が見つかりません".into());
+    }
+    let out = new_bg_command("python")
+        .arg(script)
+        .arg(&out_dir)
+        .arg(&out_dir)
+        .arg(&data_dir)
+        .current_dir(&root)
+        .output()
+        .map_err(|e| format!("ベンチマーク実行に失敗: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ベンチマークエラー: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let json_path = root.join("exp_capability_benchmark.json");
+    let raw = fs::read_to_string(&json_path)
+        .map_err(|e| format!("ベンチマーク結果の読み込みに失敗: {}", e))?;
+    serde_json::from_str(&raw).map_err(|e| format!("JSON解析エラー: {}", e))
+}
+
+#[tauri::command]
+fn export_adapter_package(
+    project_dir: String,
+    format: String,
+    quant: String,
+) -> Result<ExportResult, String> {
+    let dir = PathBuf::from(project_dir.trim());
+    if !dir.exists() {
+        return Err(format!("出力先フォルダが存在しません: {}", project_dir));
+    }
+    let export_dir = dir.join("export");
+    fs::create_dir_all(&export_dir).map_err(|e| format!("エクスポート先作成失敗: {}", e))?;
+    let meta = serde_json::json!({
+        "format": format,
+        "quant": quant,
+        "source_dir": project_dir,
+        "manifest": dir.join("lora_manifest.json").to_string_lossy().replace('\\', "/"),
+        "weights": dir.join("lora_weights.bin").to_string_lossy().replace('\\', "/"),
+        "status": "prepared",
+    });
+    let file_name = if format == "gguf" {
+        format!("export_config_{}.json", quant.to_lowercase())
+    } else {
+        format!("export_config_{}.json", format.to_lowercase())
+    };
+    let out_file = export_dir.join(file_name);
+    fs::write(&out_file, serde_json::to_string_pretty(&meta).unwrap_or_default())
+        .map_err(|e| format!("設定書き出し失敗: {}", e))?;
+    Ok(ExportResult {
+        ok: true,
+        format,
+        output_path: out_file.to_string_lossy().replace('\\', "/"),
+        message: format!("エクスポート設定（{}）を保存しました", quant),
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -759,6 +899,10 @@ pub fn run() {
             run_verify,
             list_lora_exports,
             read_train_log,
+            get_system_telemetry,
+            prepare_project_dir,
+            run_benchmark_script,
+            export_adapter_package,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FT Studio");

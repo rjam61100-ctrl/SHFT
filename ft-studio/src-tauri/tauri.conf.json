@@ -12,13 +12,13 @@
   "app": {
     "windows": [
       {
-        "title": "FT Studio — SHFT Vulkan 1.3 Engine",
+        "title": "FT Studio",
         "width": 1440,
         "height": 900,
-        "minWidth": 1120,
-        "minHeight": 720,
+        "minWidth": 1080,
+        "minHeight": 700,
         "resizable": true,
-        "backgroundColor": "#0B0D12"
+        "backgroundColor": "#FFFFFF"
       }
     ],
     "security": {

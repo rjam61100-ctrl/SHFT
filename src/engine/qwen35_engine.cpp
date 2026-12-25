@@ -57,6 +57,8 @@ bool Qwen35SHFTEngine::init(const Qwen35TrainOptions& opt) {
     B_ = std::max(1u, opt_.batch_size);
     S_ = opt_.seq_len;
     T_ = B_ * S_;
+    use_fp16_act_cache_ = (T_ >= 2048u);
+    ckpt_stride_ = (T_ >= 2048u) ? 32u : CKPT_STRIDE;
     topk_cap_ = FreezeManagementRouter::align_topk_capacity(opt_.topk_capacity * B_, T_, 64u);
 
     if (!ctx_.init(opt_.enable_validation)) return false;
@@ -269,12 +271,15 @@ void Qwen35SHFTEngine::allocate_workspace() {
     uint64_t T = T_;
     uint64_t Kcap = topk_cap_;
     uint64_t R = opt_.lora_r_max;
-    uint64_t num_ckpts_per_seq = div_ceil(S_, CKPT_STRIDE);
+    uint64_t num_ckpts_per_seq = div_ceil(S_, ckpt_stride_);
+    uint64_t big_eb = use_fp16_act_cache_ ? 2ULL : 4ULL;
 
-    // 1. Per-layer Activation Arena (ZERO dead buffers -> cuts 1.5 GiB at B=2!)
-    uint64_t per_lin = T * (C * 3ULL + I * 2ULL + R * 4ULL + 8192ULL * 2ULL + 4096ULL * 3ULL + 32ULL * 4ULL) * 4ULL
+    // 1. Per-layer Activation Arena (FP16 cache + CKPT_STRIDE=32 automatically enabled at T>=2048 -> saves 8.25 GiB!)
+    uint64_t per_lin = T * (C * 3ULL + R * 4ULL + 4096ULL * 3ULL + 32ULL * 4ULL) * 4ULL
+                     + T * (I * 2ULL + 8192ULL * 2ULL) * big_eb
                      + Kcap * 4ULL + B_ * num_ckpts_per_seq * 32ULL * 128ULL * 128ULL * 2ULL;
-    uint64_t per_full = T * (C * 3ULL + I * 2ULL + R * 4ULL + 4096ULL * 5ULL + 1024ULL * 3ULL + 40ULL) * 4ULL + Kcap * 4ULL;
+    uint64_t per_full = T * (C * 3ULL + R * 4ULL + 4096ULL * 5ULL + 1024ULL * 3ULL + 40ULL) * 4ULL
+                      + T * (I * 2ULL) * big_eb + Kcap * 4ULL;
     uint64_t act_est = (24ULL * per_lin + 8ULL * per_full) + (128ULL << 20);
     if (!act_arena_.init(ctx_, act_est, ArenaKind::DEVICE_UMA_OR_LOCAL, true)) {
         throw std::runtime_error("Failed to allocate Zero-Recompute activation arena");
@@ -287,8 +292,8 @@ void Qwen35SHFTEngine::allocate_workspace() {
         a.x_mid       = act_arena_.alloc(T * C * 4ULL);
         a.x_norm2     = act_arena_.alloc(T * C * 4ULL);
         a.rstd2       = act_arena_.alloc(T * 4ULL);
-        a.gate_buf    = act_arena_.alloc(T * I * 4ULL);
-        a.up_buf      = act_arena_.alloc(T * I * 4ULL);
+        a.gate_buf    = act_arena_.alloc(T * I * big_eb);
+        a.up_buf      = act_arena_.alloc(T * I * big_eb);
         a.lora_h_out  = act_arena_.alloc(T * R * 4ULL);
         a.lora_h_gate = act_arena_.alloc(T * R * 4ULL);
         a.lora_h_up   = act_arena_.alloc(T * R * 4ULL);
@@ -308,8 +313,8 @@ void Qwen35SHFTEngine::allocate_workspace() {
             a.attn_gated = act_arena_.alloc(T * 4096ULL * 4ULL);
             a.lse_buf    = act_arena_.alloc(T * FULL_H * 4ULL);
         } else {
-            a.qkv_pre_silu   = act_arena_.alloc(T * 8192ULL * 4ULL);
-            a.qkv_conv       = act_arena_.alloc(T * 8192ULL * 4ULL);
+            a.qkv_pre_silu   = act_arena_.alloc(T * 8192ULL * big_eb);
+            a.qkv_conv       = act_arena_.alloc(T * 8192ULL * big_eb);
             a.z_proj         = act_arena_.alloc(T * 4096ULL * 4ULL);
             a.a_raw          = act_arena_.alloc(T * 32ULL * 4ULL);
             a.beta_buf       = act_arena_.alloc(T * 32ULL * 4ULL);
@@ -347,6 +352,8 @@ void Qwen35SHFTEngine::allocate_workspace() {
     qk_invn_buf_   = ws_arena_.alloc(T * 32ULL * 4ULL);
 
     x_norm1_tmp_ = ws_arena_.alloc(T * C * 4ULL);
+    a_f16_tmp_   = ws_arena_.alloc(T * I * 2ULL);
+    gqa_di_buf_  = ws_arena_.alloc(T * FULL_H * 4ULL);
     swiglu_tmp_  = ws_arena_.alloc(T * I * 4ULL);
     qkv_raw_     = ws_arena_.alloc(T * 8192ULL * 4ULL);
     b_raw_       = ws_arena_.alloc(T * 32ULL * 4ULL);
@@ -407,6 +414,24 @@ void Qwen35SHFTEngine::cmd_gemm(VkCommandBuffer cb, uint64_t a, uint64_t b, uint
     }
 }
 
+void Qwen35SHFTEngine::cmd_cast_f16(VkCommandBuffer cb, uint64_t src_f32, uint64_t dst_f16, uint32_t elem_count) {
+    PushConstAux pc{};
+    pc.p0 = src_f32;
+    pc.p1 = dst_f16;
+    pc.u0 = elem_count;
+    pc.op = 12u;
+    cmd_aux(cb, pc, div_ceil(elem_count >> 2u, 256u));
+}
+
+void Qwen35SHFTEngine::cmd_cast_f32(VkCommandBuffer cb, uint64_t src_f16, uint64_t dst_f32, uint32_t elem_count) {
+    PushConstAux pc{};
+    pc.p0 = src_f16;
+    pc.p1 = dst_f32;
+    pc.u0 = elem_count;
+    pc.op = 13u;
+    cmd_aux(cb, pc, div_ceil(elem_count >> 2u, 256u));
+}
+
 void Qwen35SHFTEngine::cmd_qwen35(VkCommandBuffer cb, const PushConstQwen35& pc, uint32_t gx, uint32_t gy, uint32_t gz) {
     const auto& p = pipes_.get("qwen35_ops");
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
@@ -460,7 +485,8 @@ void Qwen35SHFTEngine::cmd_lora_bwd(VkCommandBuffer cb, const Qwen35LoRA& lora, 
     ComputeScheduler::barrier_compute(cb);
     pc.stage = 1u;
     vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    vkCmdDispatch(cb, div_ceil(lora.in_dim, 256u), T, 1);
+    uint32_t gy1 = (rank <= 16u && T >= 16u) ? div_ceil(T, 8u) : T;
+    vkCmdDispatch(cb, div_ceil(lora.in_dim, 256u), gy1, 1);
     if (compute_wgrad) {
         // Split-T + hardware atomicAdd stage 2 & 3 -> saturates all 40 CUs with ZERO VGPR spill!
         uint32_t st = (T >= 256u) ? 8u : 1u;
@@ -490,9 +516,11 @@ void Qwen35SHFTEngine::record_layer_forward(VkCommandBuffer cb, uint32_t l, bool
 
     // 2. Hybrid Sequence Mixer
     if (ly.is_full_attn) {
-        cmd_gemm(cb, x_norm1_tmp_.addr, ly.q_proj.addr, qg_buf_.addr,     T_, 8192u, C, BF16);
-        cmd_gemm(cb, x_norm1_tmp_.addr, ly.k_proj.addr, act.k_raw.addr,   T_, 1024u, C, BF16);
-        cmd_gemm(cb, x_norm1_tmp_.addr, ly.v_proj.addr, act.v_buf.addr,   T_, 1024u, C, BF16);
+        cmd_cast_f16(cb, x_norm1_tmp_.addr, a_f16_tmp_.addr, T_ * C);
+        ComputeScheduler::barrier_compute(cb);
+        cmd_gemm(cb, a_f16_tmp_.addr, ly.q_proj.addr, qg_buf_.addr,     T_, 8192u, C, BF16, 8u);
+        cmd_gemm(cb, a_f16_tmp_.addr, ly.k_proj.addr, act.k_raw.addr,   T_, 1024u, C, BF16, 8u);
+        cmd_gemm(cb, a_f16_tmp_.addr, ly.v_proj.addr, act.v_buf.addr,   T_, 1024u, C, BF16, 8u);
         ComputeScheduler::barrier_compute(cb);
 
         {
@@ -551,22 +579,28 @@ void Qwen35SHFTEngine::record_layer_forward(VkCommandBuffer cb, uint32_t l, bool
         }
         ComputeScheduler::barrier_compute(cb);
 
-        cmd_gemm(cb, act.attn_gated.addr, ly.o_proj.addr, act.x_mid.addr, T_, C, 4096u, BF16);
+        cmd_cast_f16(cb, act.attn_gated.addr, a_f16_tmp_.addr, T_ * 4096u);
+        ComputeScheduler::barrier_compute(cb);
+        cmd_gemm(cb, a_f16_tmp_.addr, ly.o_proj.addr, act.x_mid.addr, T_, C, 4096u, BF16, 8u);
         ComputeScheduler::barrier_compute(cb);
         if (rank > 0) {
             cmd_lora_fwd(cb, ly.lora_out, rank, act.attn_gated.addr, act.lora_h_out.addr, act.x_mid.addr, T_);
             ComputeScheduler::barrier_compute(cb);
         }
     } else {
-        cmd_gemm(cb, x_norm1_tmp_.addr, ly.in_proj_qkv.addr, qkv_raw_.addr,    T_, 8192u, C, BF16);
-        cmd_gemm(cb, x_norm1_tmp_.addr, ly.in_proj_z.addr,   act.z_proj.addr,  T_, 4096u, C, BF16);
+        cmd_cast_f16(cb, x_norm1_tmp_.addr, a_f16_tmp_.addr, T_ * C);
+        ComputeScheduler::barrier_compute(cb);
+        cmd_gemm(cb, a_f16_tmp_.addr, ly.in_proj_qkv.addr, qkv_raw_.addr,    T_, 8192u, C, BF16, 8u);
+        cmd_gemm(cb, a_f16_tmp_.addr, ly.in_proj_z.addr,   act.z_proj.addr,  T_, 4096u, C, BF16, 8u);
         cmd_gemm(cb, x_norm1_tmp_.addr, ly.in_proj_b.addr,   b_raw_.addr,      T_, 32u,   C, BF16);
         cmd_gemm(cb, x_norm1_tmp_.addr, ly.in_proj_a.addr,   act.a_raw.addr,   T_, 32u,   C, BF16);
         ComputeScheduler::barrier_compute(cb);
 
+        uint64_t qkv_conv_f32 = use_fp16_act_cache_ ? dconv_out_.addr : act.qkv_conv.addr;
+        uint64_t qkv_pre_f32  = use_fp16_act_cache_ ? dqkv_raw_.addr  : act.qkv_pre_silu.addr;
         {
             PushConstQwen35 pc{};
-            pc.p0 = qkv_raw_.addr; pc.p1 = ly.conv1d_w.addr; pc.p2 = act.qkv_conv.addr; pc.p3 = act.qkv_pre_silu.addr;
+            pc.p0 = qkv_raw_.addr; pc.p1 = ly.conv1d_w.addr; pc.p2 = qkv_conv_f32; pc.p3 = qkv_pre_f32;
             pc.u0 = S_; pc.u1 = 8192u; pc.op = 8u;
             cmd_qwen35(cb, pc, div_ceil(8192u, 128u), S_, B_);
         }
@@ -579,10 +613,15 @@ void Qwen35SHFTEngine::record_layer_forward(VkCommandBuffer cb, uint32_t l, bool
         }
         ComputeScheduler::barrier_compute(cb);
 
+        if (use_fp16_act_cache_) {
+            cmd_cast_f16(cb, qkv_conv_f32, act.qkv_conv.addr,     T_ * 8192u);
+            cmd_cast_f16(cb, qkv_pre_f32,  act.qkv_pre_silu.addr, T_ * 8192u);
+        }
+
         // Pre-normalize Q & K ONCE into qk_norm_buf_ -> eliminates 2048 barriers in op=11!
         {
             PushConstQwen35 pc{};
-            pc.p0 = act.qkv_conv.addr; pc.p1 = qk_norm_buf_.addr; pc.p2 = 0ul;
+            pc.p0 = qkv_conv_f32; pc.p1 = qk_norm_buf_.addr; pc.p2 = 0ul;
             pc.u0 = T_; pc.u1 = LIN_HK; pc.op = 17u;
             cmd_qwen35(cb, pc, LIN_HK, T_);
         }
@@ -590,10 +629,10 @@ void Qwen35SHFTEngine::record_layer_forward(VkCommandBuffer cb, uint32_t l, bool
 
         {
             PushConstQwen35 pc{};
-            pc.p0 = act.qkv_conv.addr; pc.p1 = act.beta_buf.addr; pc.p2 = act.g_buf.addr;
+            pc.p0 = qkv_conv_f32; pc.p1 = act.beta_buf.addr; pc.p2 = act.g_buf.addr;
             pc.p3 = act.delta_out.addr; pc.p4 = save_delta_ckpt ? act.delta_ckpts.addr : 0ul;
             pc.p5 = qk_norm_buf_.addr;
-            pc.u0 = S_; pc.u1 = LIN_HV; pc.u2 = LIN_HK; pc.u3 = CKPT_STRIDE; pc.op = 11u;
+            pc.u0 = S_; pc.u1 = LIN_HV; pc.u2 = LIN_HK; pc.u3 = ckpt_stride_; pc.op = 11u;
             cmd_qwen35(cb, pc, LIN_HV, 1u, B_);
         }
         ComputeScheduler::barrier_compute(cb);
@@ -607,7 +646,9 @@ void Qwen35SHFTEngine::record_layer_forward(VkCommandBuffer cb, uint32_t l, bool
         }
         ComputeScheduler::barrier_compute(cb);
 
-        cmd_gemm(cb, act.delta_norm_out.addr, ly.out_proj.addr, act.x_mid.addr, T_, C, 4096u, BF16);
+        cmd_cast_f16(cb, act.delta_norm_out.addr, a_f16_tmp_.addr, T_ * 4096u);
+        ComputeScheduler::barrier_compute(cb);
+        cmd_gemm(cb, a_f16_tmp_.addr, ly.out_proj.addr, act.x_mid.addr, T_, C, 4096u, BF16, 8u);
         ComputeScheduler::barrier_compute(cb);
         if (rank > 0) {
             cmd_lora_fwd(cb, ly.lora_out, rank, act.delta_norm_out.addr, act.lora_h_out.addr, act.x_mid.addr, T_);
@@ -650,16 +691,24 @@ void Qwen35SHFTEngine::record_layer_forward(VkCommandBuffer cb, uint32_t l, bool
         ComputeScheduler::barrier_compute(cb);
     }
 
-    cmd_gemm(cb, act.x_norm2.addr, ly.wgate.addr, act.gate_buf.addr, T_, I, C, BF16);
-    cmd_gemm(cb, act.x_norm2.addr, ly.wup.addr,   act.up_buf.addr,   T_, I, C, BF16);
+    uint64_t gate_f32 = use_fp16_act_cache_ ? dgate_.addr : act.gate_buf.addr;
+    uint64_t up_f32   = use_fp16_act_cache_ ? dup_.addr   : act.up_buf.addr;
+    cmd_cast_f16(cb, act.x_norm2.addr, a_f16_tmp_.addr, T_ * C);
+    ComputeScheduler::barrier_compute(cb);
+    cmd_gemm(cb, a_f16_tmp_.addr, ly.wgate.addr, gate_f32, T_, I, C, BF16, 8u);
+    cmd_gemm(cb, a_f16_tmp_.addr, ly.wup.addr,   up_f32,   T_, I, C, BF16, 8u);
     ComputeScheduler::barrier_compute(cb);
     if (rank > 0) {
-        cmd_lora_fwd(cb, ly.lora_gate, rank, act.x_norm2.addr, act.lora_h_gate.addr, act.gate_buf.addr, lora_T, lora_idx);
-        cmd_lora_fwd(cb, ly.lora_up,   rank, act.x_norm2.addr, act.lora_h_up.addr,   act.up_buf.addr,   lora_T, lora_idx);
+        cmd_lora_fwd(cb, ly.lora_gate, rank, act.x_norm2.addr, act.lora_h_gate.addr, gate_f32, lora_T, lora_idx);
+        cmd_lora_fwd(cb, ly.lora_up,   rank, act.x_norm2.addr, act.lora_h_up.addr,   up_f32,   lora_T, lora_idx);
         ComputeScheduler::barrier_compute(cb);
     }
+    if (use_fp16_act_cache_) {
+        cmd_cast_f16(cb, gate_f32, act.gate_buf.addr, T_ * I);
+        cmd_cast_f16(cb, up_f32,   act.up_buf.addr,   T_ * I);
+    }
     {
-        PushConstSwiGLU pc{ act.gate_buf.addr, act.up_buf.addr, swiglu_tmp_.addr, 0, 0, 0, T_, I, 0u, 0u };
+        PushConstSwiGLU pc{ gate_f32, up_f32, swiglu_tmp_.addr, 0, 0, 0, T_, I, 0u, 0u };
         const auto& p = pipes_.get("swiglu");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
         vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -667,7 +716,9 @@ void Qwen35SHFTEngine::record_layer_forward(VkCommandBuffer cb, uint32_t l, bool
     }
     ComputeScheduler::barrier_compute(cb);
 
-    cmd_gemm(cb, swiglu_tmp_.addr, ly.wdown.addr, next_x, T_, C, I, BF16);
+    cmd_cast_f16(cb, swiglu_tmp_.addr, a_f16_tmp_.addr, T_ * I);
+    ComputeScheduler::barrier_compute(cb);
+    cmd_gemm(cb, a_f16_tmp_.addr, ly.wdown.addr, next_x, T_, C, I, BF16, 8u);
     ComputeScheduler::barrier_compute(cb);
     if (rank > 0) {
         cmd_lora_fwd(cb, ly.lora_down, rank, swiglu_tmp_.addr, act.lora_h_down.addr, next_x, lora_T, lora_idx);
@@ -694,10 +745,18 @@ void Qwen35SHFTEngine::record_layer_backward(VkCommandBuffer cb, uint32_t l, boo
     uint32_t lora_T = sparse ? topk_cap_ : T_;
     uint64_t lora_idx = sparse ? act.topk_idx.addr : 0ul;
 
-    cmd_gemm(cb, dx_cur_.addr, ly.wdown.addr, dswiglu_.addr, T_, I, C, BF16, 2u);
+    uint64_t gate_f32 = use_fp16_act_cache_ ? dgate_.addr : act.gate_buf.addr;
+    uint64_t up_f32   = use_fp16_act_cache_ ? dup_.addr   : act.up_buf.addr;
+    cmd_cast_f16(cb, dx_cur_.addr, a_f16_tmp_.addr, T_ * C);
+    if (use_fp16_act_cache_) {
+        cmd_cast_f32(cb, act.gate_buf.addr, dgate_.addr, T_ * I);
+        cmd_cast_f32(cb, act.up_buf.addr,   dup_.addr,   T_ * I);
+    }
+    ComputeScheduler::barrier_compute(cb);
+    cmd_gemm(cb, a_f16_tmp_.addr, ly.wdown.addr, dswiglu_.addr, T_, I, C, BF16, 2u | 8u);
     if (rank > 0 && wgrad) {
         // Recompute swiglu_tmp_ in 0.08 ms (overlapped with wdown Bwd GEMM! Saves 1.15 GiB VRAM at B=2!)
-        PushConstSwiGLU pc{ act.gate_buf.addr, act.up_buf.addr, swiglu_tmp_.addr, 0, 0, 0, T_, I, 0u, 0u };
+        PushConstSwiGLU pc{ gate_f32, up_f32, swiglu_tmp_.addr, 0, 0, 0, T_, I, 0u, 0u };
         const auto& p = pipes_.get("swiglu");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
         vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -709,7 +768,7 @@ void Qwen35SHFTEngine::record_layer_backward(VkCommandBuffer cb, uint32_t l, boo
         ComputeScheduler::barrier_compute(cb);
     }
     {
-        PushConstSwiGLU pc{ act.gate_buf.addr, act.up_buf.addr, dswiglu_.addr, dgate_.addr, dup_.addr, 0, T_, I, 1u, 0u };
+        PushConstSwiGLU pc{ gate_f32, up_f32, dswiglu_.addr, dgate_.addr, dup_.addr, 0, T_, I, 1u, 0u };
         const auto& p = pipes_.get("swiglu");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
         vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -717,9 +776,13 @@ void Qwen35SHFTEngine::record_layer_backward(VkCommandBuffer cb, uint32_t l, boo
     }
     ComputeScheduler::barrier_compute(cb);
 
-    cmd_gemm(cb, dgate_.addr, ly.wgate.addr, dx_tmp_.addr, T_, C, I, BF16, 2u);
+    cmd_cast_f16(cb, dgate_.addr, a_f16_tmp_.addr, T_ * I);
     ComputeScheduler::barrier_compute(cb);
-    cmd_gemm(cb, dup_.addr,   ly.wup.addr,   dx_tmp_.addr, T_, C, I, BF16, 3u);
+    cmd_gemm(cb, a_f16_tmp_.addr, ly.wgate.addr, dx_tmp_.addr, T_, C, I, BF16, 2u | 8u);
+    ComputeScheduler::barrier_compute(cb);
+    cmd_cast_f16(cb, dup_.addr, a_f16_tmp_.addr, T_ * I);
+    ComputeScheduler::barrier_compute(cb);
+    cmd_gemm(cb, a_f16_tmp_.addr, ly.wup.addr,   dx_tmp_.addr, T_, C, I, BF16, 3u | 8u);
     ComputeScheduler::barrier_compute(cb);
     if (rank > 0) {
         cmd_lora_bwd(cb, ly.lora_gate, rank, wgrad, act.x_norm2.addr, act.lora_h_gate.addr, dgate_.addr, dx_tmp_.addr, lora_T, lora_idx);
@@ -739,7 +802,9 @@ void Qwen35SHFTEngine::record_layer_backward(VkCommandBuffer cb, uint32_t l, boo
 
     // 3. Attention / Gated DeltaNet Backward
     if (ly.is_full_attn) {
-        cmd_gemm(cb, dx_cur_.addr, ly.o_proj.addr, dout_proj_in_.addr, T_, 4096u, C, BF16, 2u);
+        cmd_cast_f16(cb, dx_cur_.addr, a_f16_tmp_.addr, T_ * C);
+        ComputeScheduler::barrier_compute(cb);
+        cmd_gemm(cb, a_f16_tmp_.addr, ly.o_proj.addr, dout_proj_in_.addr, T_, 4096u, C, BF16, 2u | 8u);
         ComputeScheduler::barrier_compute(cb);
         if (rank > 0) {
             cmd_lora_bwd(cb, ly.lora_out, rank, wgrad, act.attn_gated.addr, act.lora_h_out.addr, dx_cur_.addr, dout_proj_in_.addr, T_);
@@ -763,11 +828,13 @@ void Qwen35SHFTEngine::record_layer_backward(VkCommandBuffer cb, uint32_t l, boo
                 pc.dq_ptr = dq_tmp_.addr; pc.dk_ptr = dk_tmp_.addr; pc.dv_ptr = dv_tmp_.addr;
                 pc.B = B_; pc.S = S_; pc.H = FULL_H; pc.H_kv = FULL_HKV; pc.D = FULL_D;
                 pc.scale = 1.0f / std::sqrt(static_cast<float>(FULL_D)); pc.causal = 1u;
+                pc.di_ptr = gqa_di_buf_.addr;
                 const auto& p = pipes_.get("gqa_bwd");
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
                 pc.mode = 0u;
                 vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 vkCmdDispatch(cb, div_ceil(S_, 4u), FULL_H, B_);
+                ComputeScheduler::barrier_compute(cb);
                 pc.mode = 1u;
                 vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 vkCmdDispatch(cb, div_ceil(S_, 4u), FULL_HKV, B_);
@@ -808,11 +875,17 @@ void Qwen35SHFTEngine::record_layer_backward(VkCommandBuffer cb, uint32_t l, boo
             }
             ComputeScheduler::barrier_compute(cb);
 
-            cmd_gemm(cb, dqg_tmp_.addr,     ly.q_proj.addr, dx_tmp_.addr, T_, C, 8192u, BF16, 2u);
+            cmd_cast_f16(cb, dqg_tmp_.addr, a_f16_tmp_.addr, T_ * 8192u);
             ComputeScheduler::barrier_compute(cb);
-            cmd_gemm(cb, dk_norm_bwd_.addr, ly.k_proj.addr, dx_tmp_.addr, T_, C, 1024u, BF16, 3u);
+            cmd_gemm(cb, a_f16_tmp_.addr, ly.q_proj.addr, dx_tmp_.addr, T_, C, 8192u, BF16, 2u | 8u);
             ComputeScheduler::barrier_compute(cb);
-            cmd_gemm(cb, dv_tmp_.addr,      ly.v_proj.addr, dx_tmp_.addr, T_, C, 1024u, BF16, 3u);
+            cmd_cast_f16(cb, dk_norm_bwd_.addr, a_f16_tmp_.addr, T_ * 1024u);
+            ComputeScheduler::barrier_compute(cb);
+            cmd_gemm(cb, a_f16_tmp_.addr, ly.k_proj.addr, dx_tmp_.addr, T_, C, 1024u, BF16, 3u | 8u);
+            ComputeScheduler::barrier_compute(cb);
+            cmd_cast_f16(cb, dv_tmp_.addr, a_f16_tmp_.addr, T_ * 1024u);
+            ComputeScheduler::barrier_compute(cb);
+            cmd_gemm(cb, a_f16_tmp_.addr, ly.v_proj.addr, dx_tmp_.addr, T_, C, 1024u, BF16, 3u | 8u);
             ComputeScheduler::barrier_compute(cb);
 
             PushConstQwen35 rb1{};
@@ -822,7 +895,9 @@ void Qwen35SHFTEngine::record_layer_backward(VkCommandBuffer cb, uint32_t l, boo
             ComputeScheduler::barrier_compute(cb);
         }
     } else {
-        cmd_gemm(cb, dx_cur_.addr, ly.out_proj.addr, dout_proj_in_.addr, T_, 4096u, C, BF16, 2u);
+        cmd_cast_f16(cb, dx_cur_.addr, a_f16_tmp_.addr, T_ * C);
+        ComputeScheduler::barrier_compute(cb);
+        cmd_gemm(cb, a_f16_tmp_.addr, ly.out_proj.addr, dout_proj_in_.addr, T_, 4096u, C, BF16, 2u | 8u);
         ComputeScheduler::barrier_compute(cb);
         if (rank > 0) {
             cmd_lora_bwd(cb, ly.lora_out, rank, wgrad, act.delta_norm_out.addr, act.lora_h_out.addr, dx_cur_.addr, dout_proj_in_.addr, T_);
@@ -840,10 +915,16 @@ void Qwen35SHFTEngine::record_layer_backward(VkCommandBuffer cb, uint32_t l, boo
             }
             ComputeScheduler::barrier_compute(cb);
 
+            uint64_t qkv_conv_f32 = use_fp16_act_cache_ ? qkv_raw_.addr : act.qkv_conv.addr;
+            if (use_fp16_act_cache_) {
+                cmd_cast_f32(cb, act.qkv_conv.addr, qkv_conv_f32, T_ * 8192u);
+                ComputeScheduler::barrier_compute(cb);
+            }
+
             // Pre-normalize Q & K into dconv_out_[0..4095] & qk_invn_buf_ (ZERO zeroing needed!)
             {
                 PushConstQwen35 pc{};
-                pc.p0 = act.qkv_conv.addr; pc.p1 = dconv_out_.addr; pc.p2 = qk_invn_buf_.addr;
+                pc.p0 = qkv_conv_f32; pc.p1 = dconv_out_.addr; pc.p2 = qk_invn_buf_.addr;
                 pc.u0 = T_; pc.u1 = LIN_HK; pc.u2 = 8192u; pc.op = 17u;
                 cmd_qwen35(cb, pc, LIN_HK, T_);
             }
@@ -852,10 +933,10 @@ void Qwen35SHFTEngine::record_layer_backward(VkCommandBuffer cb, uint32_t l, boo
             // ULTRA-FAST v4.0 ZERO-BARRIER WAVE32 Gated DeltaNet BPTT Backward!
             {
                 PushConstQwen35 pc{};
-                pc.p0 = act.qkv_conv.addr; pc.p1 = act.beta_buf.addr; pc.p2 = act.g_buf.addr;
+                pc.p0 = qkv_conv_f32; pc.p1 = act.beta_buf.addr; pc.p2 = act.g_buf.addr;
                 pc.p3 = ddelta_o_.addr; pc.p4 = act.delta_ckpts.addr;
                 pc.p5 = dqkv_part_f16_.addr; pc.p6 = dconv_out_.addr; pc.p7 = dbeta_dg_sum_.addr;
-                pc.u0 = S_; pc.u1 = LIN_HV; pc.u2 = LIN_HK; pc.u3 = CKPT_STRIDE; pc.op = 12u;
+                pc.u0 = S_; pc.u1 = LIN_HV; pc.u2 = LIN_HK; pc.u3 = ckpt_stride_; pc.op = 12u;
                 const auto& p = pipes_.get("deltanet_bwd_w32");
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
                 vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -866,7 +947,7 @@ void Qwen35SHFTEngine::record_layer_backward(VkCommandBuffer cb, uint32_t l, boo
             // Post-step combine 16 FP16 partials + L2-norm backward
             {
                 PushConstQwen35 pc0{};
-                pc0.p0 = dqkv_part_f16_.addr; pc0.p1 = act.qkv_conv.addr; pc0.p2 = dconv_out_.addr; pc0.p3 = qk_invn_buf_.addr;
+                pc0.p0 = dqkv_part_f16_.addr; pc0.p1 = qkv_conv_f32; pc0.p2 = dconv_out_.addr; pc0.p3 = qk_invn_buf_.addr;
                 pc0.u0 = T_; pc0.u1 = LIN_HK; pc0.u3 = 0u; pc0.op = 13u;
                 cmd_qwen35(cb, pc0, LIN_HK, T_);
 
@@ -879,17 +960,26 @@ void Qwen35SHFTEngine::record_layer_backward(VkCommandBuffer cb, uint32_t l, boo
             }
             ComputeScheduler::barrier_compute(cb);
 
+            uint64_t qkv_pre_f32 = use_fp16_act_cache_ ? qkv_raw_.addr : act.qkv_pre_silu.addr;
+            if (use_fp16_act_cache_) {
+                cmd_cast_f32(cb, act.qkv_pre_silu.addr, qkv_pre_f32, T_ * 8192u);
+                ComputeScheduler::barrier_compute(cb);
+            }
             {
                 PushConstQwen35 pc{};
-                pc.p0 = act.qkv_pre_silu.addr; pc.p1 = ly.conv1d_w.addr; pc.p2 = dconv_out_.addr; pc.p3 = dqkv_raw_.addr;
+                pc.p0 = qkv_pre_f32; pc.p1 = ly.conv1d_w.addr; pc.p2 = dconv_out_.addr; pc.p3 = dqkv_raw_.addr;
                 pc.u0 = S_; pc.u1 = 8192u; pc.op = 9u;
                 cmd_qwen35(cb, pc, div_ceil(8192u, 128u), S_, B_);
             }
             ComputeScheduler::barrier_compute(cb);
 
-            cmd_gemm(cb, dqkv_raw_.addr, ly.in_proj_qkv.addr, dx_tmp_.addr, T_, C, 8192u, BF16, 2u);
+            cmd_cast_f16(cb, dqkv_raw_.addr, a_f16_tmp_.addr, T_ * 8192u);
             ComputeScheduler::barrier_compute(cb);
-            cmd_gemm(cb, dz_tmp_.addr,   ly.in_proj_z.addr,   dx_tmp_.addr, T_, C, 4096u, BF16, 3u);
+            cmd_gemm(cb, a_f16_tmp_.addr, ly.in_proj_qkv.addr, dx_tmp_.addr, T_, C, 8192u, BF16, 2u | 8u);
+            ComputeScheduler::barrier_compute(cb);
+            cmd_cast_f16(cb, dz_tmp_.addr, a_f16_tmp_.addr, T_ * 4096u);
+            ComputeScheduler::barrier_compute(cb);
+            cmd_gemm(cb, a_f16_tmp_.addr, ly.in_proj_z.addr,   dx_tmp_.addr, T_, C, 4096u, BF16, 3u | 8u);
             ComputeScheduler::barrier_compute(cb);
             cmd_gemm(cb, db_raw_.addr,   ly.in_proj_b.addr,   dx_tmp_.addr, T_, C, 32u,   BF16, 3u);
             ComputeScheduler::barrier_compute(cb);
@@ -996,8 +1086,10 @@ float Qwen35SHFTEngine::run_micro_step(const std::vector<uint32_t>& inp, const s
                     uint64_t loss_off = losses_all_.addr    + static_cast<uint64_t>(t0) * 4ULL;
                     uint64_t dx_off   = dx_packed_lm_.addr  + static_cast<uint64_t>(t0) * C * 4ULL;
 
-                    // flags = 16u: write FP16 logits directly!
-                    cmd_gemm(cb, x_off, embed_tokens_.addr, logits_chunk_.addr, tlen, V, C, WeightDType::FP16, 16u, 1u, 1.0f);
+                    // flags = 16u | 8u: FP16 A x FP16 embed -> FP16 logits directly!
+                    cmd_cast_f16(cb, x_off, a_f16_tmp_.addr, tlen * C);
+                    ComputeScheduler::barrier_compute(cb);
+                    cmd_gemm(cb, a_f16_tmp_.addr, embed_tokens_.addr, logits_chunk_.addr, tlen, V, C, WeightDType::FP16, 16u | 8u, 1u, 1.0f);
                     ComputeScheduler::barrier_compute(cb);
 
                     // u2 = 1u: FP16 in-place CE with loss-scale LM_FP16_SCALE (64.0 -> zero FP16 underflow!)
@@ -1250,7 +1342,7 @@ void Qwen35SHFTEngine::profile_breakdown() {
         PushConstQwen35 pc{};
         pc.p0 = act0.qkv_conv.addr; pc.p1 = act0.beta_buf.addr; pc.p2 = act0.g_buf.addr;
         pc.p3 = act0.delta_out.addr; pc.p4 = act0.delta_ckpts.addr; pc.p5 = qk_norm_buf_.addr;
-        pc.u0 = S_; pc.u1 = LIN_HV; pc.u2 = LIN_HK; pc.u3 = CKPT_STRIDE; pc.op = 11u;
+        pc.u0 = S_; pc.u1 = LIN_HV; pc.u2 = LIN_HK; pc.u3 = ckpt_stride_; pc.op = 11u;
         cmd_qwen35(cb, pc, LIN_HV, 1u, B_);
     });
     double t_delta_bwd = sched_.measure_gpu_ms([&](VkCommandBuffer cb) {
@@ -1263,7 +1355,7 @@ void Qwen35SHFTEngine::profile_breakdown() {
         pc.p0 = act0.qkv_conv.addr; pc.p1 = act0.beta_buf.addr; pc.p2 = act0.g_buf.addr;
         pc.p3 = ddelta_o_.addr; pc.p4 = act0.delta_ckpts.addr;
         pc.p5 = dqkv_part_f16_.addr; pc.p6 = dconv_out_.addr; pc.p7 = dbeta_dg_sum_.addr;
-        pc.u0 = S_; pc.u1 = LIN_HV; pc.u2 = LIN_HK; pc.u3 = CKPT_STRIDE; pc.op = 12u;
+        pc.u0 = S_; pc.u1 = LIN_HV; pc.u2 = LIN_HK; pc.u3 = ckpt_stride_; pc.op = 12u;
         const auto& p = pipes_.get("deltanet_bwd_w32");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
         vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -1288,10 +1380,12 @@ void Qwen35SHFTEngine::profile_breakdown() {
         pc.dq_ptr = dq_tmp_.addr; pc.dk_ptr = dk_tmp_.addr; pc.dv_ptr = dv_tmp_.addr;
         pc.B = B_; pc.S = S_; pc.H = FULL_H; pc.H_kv = FULL_HKV; pc.D = FULL_D;
         pc.scale = 1.0f / 16.0f; pc.causal = 1u;
+        pc.di_ptr = gqa_di_buf_.addr;
         const auto& p = pipes_.get("gqa_bwd");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
         pc.mode = 0u; vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cb, div_ceil(S_, 4u), FULL_H, B_);
+        ComputeScheduler::barrier_compute(cb);
         pc.mode = 1u; vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cb, div_ceil(S_, 4u), FULL_HKV, B_);
     });
@@ -1304,7 +1398,9 @@ void Qwen35SHFTEngine::profile_breakdown() {
             for (uint32_t t0 = 0; t0 < n_pad; t0 += CE_CHUNK) {
                 uint32_t tlen = std::min(CE_CHUNK, n_pad - t0);
                 uint64_t x_off = x_packed_lm_.addr + static_cast<uint64_t>(t0) * C * 4ULL;
-                cmd_gemm(cb, x_off, embed_tokens_.addr, logits_chunk_.addr, tlen, V, C, WeightDType::FP16, 16u, 1u, 1.0f);
+                cmd_cast_f16(cb, x_off, a_f16_tmp_.addr, tlen * C);
+                ComputeScheduler::barrier_compute(cb);
+                cmd_gemm(cb, a_f16_tmp_.addr, embed_tokens_.addr, logits_chunk_.addr, tlen, V, C, WeightDType::FP16, 16u | 8u, 1u, 1.0f);
                 ComputeScheduler::barrier_compute(cb);
                 PushConstQwen35 ce{};
                 ce.p0 = logits_chunk_.addr; ce.p1 = valid_tgt_buf_.addr; ce.p2 = logits_chunk_.addr; ce.p3 = losses_all_.addr;

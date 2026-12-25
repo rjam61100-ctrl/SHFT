@@ -3,12 +3,10 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #include "common_bda.glsl"
 
-// ULTRA-FAST ZERO-BARRIER WAVE32 Gated DeltaNet BPTT Backward (v4.0)
-//   - local_size_x = 32 (EXACTLY 1 Wave32 subgroup per workgroup!)
-//   - ZERO workgroup barrier() calls in the ENTIRE kernel! All reductions use single-instruction
-//     hardware subgroupAdd / subgroupBroadcast across the 32 lockstep lanes!
-//   - Each lane (0..31) owns 4 k-rows (lane, lane+32, lane+64, lane+96) across 8 v-columns (v_blk*8..+7).
-//   - S_dec[8][32][4] stored as lane-private packed FP16 uvec4 in LDS (16.0 KiB, ZERO bank conflicts, ZERO spill!).
+// ULTRA-FAST ZERO-BARRIER WAVE32 Gated DeltaNet BPTT Backward (v4.1 Turbo)
+//   - local_size_x = 32 (EXACTLY 1 Wave32 subgroup per workgroup -> ZERO barrier()!)
+//   - Half-LDS Sub-Chunking (SUB=4 inside CS=8): 9.0 KiB LDS (down from 18 KiB) -> 7 WGs/CU (2.33x occupancy!)
+//   - Vectorized uvec4 (128-bit) FP16 checkpoint loads (8x fewer load instructions!).
 //   - ZERO atomicAdd contention: writes coalesced FP16 dPart and tiny dBGp[T, 32, 16, 2]!
 // Dispatch: (H_v=32, 16, B), local_size_x = 32
 
@@ -22,7 +20,7 @@ layout(push_constant, scalar) uniform PC {
     uint64_t p4; // ckpt_fp16 [B, num_chunks, 32, 128, 128]
     uint64_t p5; // dPart_fp16 [B*S, 32, 16, 256]
     uint64_t p6; // dConv [B*S, 8192] (IN: pre-norm q,k at 0..4095; OUT: dV at 4096..8191)
-    uint64_t p7; // dBGp [B*S, 32, 16, 2] (ZERO atomic contention!)
+    uint64_t p7; // dBGp [B*S, 32, 16, 2]
     uint u0;     // S (per-seq length)
     uint u1;     // H_v (32)
     uint u2;     // H_k (16)
@@ -33,10 +31,25 @@ layout(push_constant, scalar) uniform PC {
     uint pad0;
 } pc;
 
-// 100% lane-private LDS: 8 steps * 32 lanes * 4 k-slices * 16B (8 f16) = 16,384 B (16.0 KiB!)
-shared uvec4 sh_Sdec[8][32][4];
-// Lane-private cached k_norm (4 k-slices * 2B = 8B -> 8 * 32 * 8B = 2,048 B = 2.0 KiB!)
-shared uvec2 sh_k4[8][32];
+// 9.0 KiB total LDS -> 7 WGs/CU on RDNA 3.5 (was 18 KiB -> 3 WGs/CU!)
+shared uvec4 sh_Sdec[4][32][4]; // 8,192 B
+shared uvec2 sh_k4[4][32];      // 1,024 B
+
+void load_ckpt_u4(uint64_t ckpt_ptr, uint b, uint num_chunks, uint ci, uint Hv, uint h, uint v_blk, uint lane, out float st[4][8]) {
+    Uvec4Buf CkptU4 = Uvec4Buf(ckpt_ptr);
+    uint cbase_u4 = ((b * num_chunks + ci) * Hv + h) * 2048u + v_blk;
+    for (uint r = 0u; r < 4u; ++r) {
+        uvec4 p = CkptU4.v[cbase_u4 + (lane + r * 32u) * 16u];
+        vec2 v01 = unpackHalf2x16(p.x);
+        vec2 v23 = unpackHalf2x16(p.y);
+        vec2 v45 = unpackHalf2x16(p.z);
+        vec2 v67 = unpackHalf2x16(p.w);
+        st[r][0] = v01.x; st[r][1] = v01.y;
+        st[r][2] = v23.x; st[r][3] = v23.y;
+        st[r][4] = v45.x; st[r][5] = v45.y;
+        st[r][6] = v67.x; st[r][7] = v67.y;
+    }
+}
 
 void main() {
     uint lane  = gl_LocalInvocationID.x; // 0..31
@@ -56,210 +69,243 @@ void main() {
     FloatBuf Beta  = FloatBuf(pc.p1);
     FloatBuf G     = FloatBuf(pc.p2);
     FloatBuf dOut  = FloatBuf(pc.p3);
-    F16Buf   Ckpt  = F16Buf(pc.p4);
     F16Buf   dPart = F16Buf(pc.p5);
     FloatBuf dConv = FloatBuf(pc.p6);
     FloatBuf dBGp  = FloatBuf(pc.p7);
 
     float inv_sqrt_d = inversesqrt(128.0);
 
-    // 4 k-rows x 8 v-cols gradient state in registers (32 VGPRs)
     float dS[4][8];
     for (uint r = 0u; r < 4u; ++r)
         for (uint j = 0u; j < 8u; ++j)
             dS[r][j] = 0.0;
 
-    // Per-step scalars held in lanes 0..7 (each lane j in 0..7 owns column j -> ZERO LDS!)
-    float lv[8], lkv[8], ldel[8], ldo[8];
-    float c_decay[8], c_beta[8];
+    float lv[4], lkv[4], ldel[4], ldo[4];
+    float c_decay[4], c_beta[4];
 
     for (int ci = int(num_chunks) - 1; ci >= 0; --ci) {
         uint t0_loc = uint(ci) * CS;
         uint clen   = min(CS, S - t0_loc);
 
-        // 1. Load FP16 checkpoint S[4][8] for this lane's 4 k-rows
-        float st[4][8];
-        uint cbase_h = ((b * num_chunks + uint(ci)) * pc.u1 + h) * 16384u + v_off;
-        for (uint r = 0u; r < 4u; ++r) {
-            uint row_c = cbase_h + (lane + r * 32u) * 128u;
-            for (uint j = 0u; j < 8u; ++j) {
-                st[r][j] = float(Ckpt.v[row_c + j]);
-            }
-        }
+        // Split CS into sub-chunks of 4 (in reverse order: [4..7] then [0..3])
+        // -> Keeps LDS at 9 KiB (7 WGs/CU!) with zero extra checkpoint VRAM!
+        uint n_sub = (clen + 3u) >> 2u;
+        for (int sb = int(n_sub) - 1; sb >= 0; --sb) {
+            uint sub_start = uint(sb) * 4u;
+            uint sub_len   = min(4u, clen - sub_start);
 
-        // 2. Forward CS=8 steps (ZERO barriers!)
-        for (uint s = 0u; s < clen; ++s) {
-            uint t = b_tok_off + t0_loc + s;
-            uint row_base = t * 8192u;
-            uint k_base   = row_base + 2048u + hk * 128u + lane;
+            float st[4][8];
+            load_ckpt_u4(pc.p4, b, num_chunks, uint(ci), pc.u1, h, v_blk, lane, st);
 
-            float k0 = dConv.v[k_base +  0u];
-            float k1 = dConv.v[k_base + 32u];
-            float k2 = dConv.v[k_base + 64u];
-            float k3 = dConv.v[k_base + 96u];
-            sh_k4[s][lane] = uvec2(packHalf2x16(vec2(k0, k1)), packHalf2x16(vec2(k2, k3)));
-
-            float decay = exp(G.v[t * pc.u1 + h]);
-            float beta  = Beta.v[t * pc.u1 + h];
-            c_decay[s] = decay;
-            c_beta[s]  = beta;
-
-            // Decay S & save lane-private FP16 S_dec to LDS
-            for (uint r = 0u; r < 4u; ++r) {
-                for (uint j = 0u; j < 8u; ++j) st[r][j] *= decay;
-                sh_Sdec[s][lane][r] = uvec4(
-                    packHalf2x16(vec2(st[r][0], st[r][1])),
-                    packHalf2x16(vec2(st[r][2], st[r][3])),
-                    packHalf2x16(vec2(st[r][4], st[r][5])),
-                    packHalf2x16(vec2(st[r][6], st[r][7]))
-                );
-            }
-
-            // Compute kv_mem[0..7] via 1-instruction hardware subgroupAdd (ZERO barriers!)
-            float kv0 = subgroupAdd(fma(st[0][0], k0, fma(st[1][0], k1, fma(st[2][0], k2, st[3][0] * k3))));
-            float kv1 = subgroupAdd(fma(st[0][1], k0, fma(st[1][1], k1, fma(st[2][1], k2, st[3][1] * k3))));
-            float kv2 = subgroupAdd(fma(st[0][2], k0, fma(st[1][2], k1, fma(st[2][2], k2, st[3][2] * k3))));
-            float kv3 = subgroupAdd(fma(st[0][3], k0, fma(st[1][3], k1, fma(st[2][3], k2, st[3][3] * k3))));
-            float kv4 = subgroupAdd(fma(st[0][4], k0, fma(st[1][4], k1, fma(st[2][4], k2, st[3][4] * k3))));
-            float kv5 = subgroupAdd(fma(st[0][5], k0, fma(st[1][5], k1, fma(st[2][5], k2, st[3][5] * k3))));
-            float kv6 = subgroupAdd(fma(st[0][6], k0, fma(st[1][6], k1, fma(st[2][6], k2, st[3][6] * k3))));
-            float kv7 = subgroupAdd(fma(st[0][7], k0, fma(st[1][7], k1, fma(st[2][7], k2, st[3][7] * k3))));
-
-            // Lanes 0..7 load v_val & dOut coalesced (8 threads -> 1 cache line!), then broadcast!
-            float v_me  = (lane < 8u) ? QKV.v[row_base + 4096u + h * 128u + v_off + lane] : 0.0;
-            float do_me = (lane < 8u) ? dOut.v[t * 4096u + h * 128u + v_off + lane]       : 0.0;
-            float kv_me = (lane == 0u) ? kv0 : (lane == 1u) ? kv1 : (lane == 2u) ? kv2 : (lane == 3u) ? kv3 :
-                          (lane == 4u) ? kv4 : (lane == 5u) ? kv5 : (lane == 6u) ? kv6 : kv7;
-            float del_me = (v_me - kv_me) * beta;
-
-            if (lane < 8u) {
-                lv[s]   = v_me;
-                lkv[s]  = kv_me;
-                ldel[s] = del_me;
-                ldo[s]  = do_me;
+            // Fast-forward silently across earlier sub-chunks (no LDS writes!)
+            for (uint s = 0u; s < sub_start; ++s) {
+                uint t = b_tok_off + t0_loc + s;
+                uint row_base = t * 8192u;
+                uint k_base   = row_base + 2048u + hk * 128u + lane;
+                float k0 = dConv.v[k_base +  0u];
+                float k1 = dConv.v[k_base + 32u];
+                float k2 = dConv.v[k_base + 64u];
+                float k3 = dConv.v[k_base + 96u];
+                float decay = exp(G.v[t * pc.u1 + h]);
+                float beta  = Beta.v[t * pc.u1 + h];
+                for (uint r = 0u; r < 4u; ++r)
+                    for (uint j = 0u; j < 8u; ++j)
+                        st[r][j] *= decay;
+                float kv0 = subgroupAdd(fma(st[0][0], k0, fma(st[1][0], k1, fma(st[2][0], k2, st[3][0] * k3))));
+                float kv1 = subgroupAdd(fma(st[0][1], k0, fma(st[1][1], k1, fma(st[2][1], k2, st[3][1] * k3))));
+                float kv2 = subgroupAdd(fma(st[0][2], k0, fma(st[1][2], k1, fma(st[2][2], k2, st[3][2] * k3))));
+                float kv3 = subgroupAdd(fma(st[0][3], k0, fma(st[1][3], k1, fma(st[2][3], k2, st[3][3] * k3))));
+                float kv4 = subgroupAdd(fma(st[0][4], k0, fma(st[1][4], k1, fma(st[2][4], k2, st[3][4] * k3))));
+                float kv5 = subgroupAdd(fma(st[0][5], k0, fma(st[1][5], k1, fma(st[2][5], k2, st[3][5] * k3))));
+                float kv6 = subgroupAdd(fma(st[0][6], k0, fma(st[1][6], k1, fma(st[2][6], k2, st[3][6] * k3))));
+                float kv7 = subgroupAdd(fma(st[0][7], k0, fma(st[1][7], k1, fma(st[2][7], k2, st[3][7] * k3))));
+                float v_me  = (lane < 8u) ? QKV.v[row_base + 4096u + h * 128u + v_off + lane] : 0.0;
+                float kv_me = (lane == 0u) ? kv0 : (lane == 1u) ? kv1 : (lane == 2u) ? kv2 : (lane == 3u) ? kv3 :
+                              (lane == 4u) ? kv4 : (lane == 5u) ? kv5 : (lane == 6u) ? kv6 : kv7;
+                float del_me = (v_me - kv_me) * beta;
+                float d0 = subgroupBroadcast(del_me, 0u); float d1 = subgroupBroadcast(del_me, 1u);
+                float d2 = subgroupBroadcast(del_me, 2u); float d3 = subgroupBroadcast(del_me, 3u);
+                float d4 = subgroupBroadcast(del_me, 4u); float d5 = subgroupBroadcast(del_me, 5u);
+                float d6 = subgroupBroadcast(del_me, 6u); float d7 = subgroupBroadcast(del_me, 7u);
+                float kr[4] = float[4](k0, k1, k2, k3);
+                for (uint r = 0u; r < 4u; ++r) {
+                    float kv = kr[r];
+                    st[r][0] = fma(kv, d0, st[r][0]); st[r][1] = fma(kv, d1, st[r][1]);
+                    st[r][2] = fma(kv, d2, st[r][2]); st[r][3] = fma(kv, d3, st[r][3]);
+                    st[r][4] = fma(kv, d4, st[r][4]); st[r][5] = fma(kv, d5, st[r][5]);
+                    st[r][6] = fma(kv, d6, st[r][6]); st[r][7] = fma(kv, d7, st[r][7]);
+                }
             }
 
-            float d0 = subgroupBroadcast(del_me, 0u); float d1 = subgroupBroadcast(del_me, 1u);
-            float d2 = subgroupBroadcast(del_me, 2u); float d3 = subgroupBroadcast(del_me, 3u);
-            float d4 = subgroupBroadcast(del_me, 4u); float d5 = subgroupBroadcast(del_me, 5u);
-            float d6 = subgroupBroadcast(del_me, 6u); float d7 = subgroupBroadcast(del_me, 7u);
+            // Forward active sub-chunk (4 steps, ZERO barriers!)
+            for (uint ls = 0u; ls < sub_len; ++ls) {
+                uint t = b_tok_off + t0_loc + sub_start + ls;
+                uint row_base = t * 8192u;
+                uint k_base   = row_base + 2048u + hk * 128u + lane;
 
-            // Rank-1 update S[r][j] += k[r] * delta[j]
-            float kr[4] = float[4](k0, k1, k2, k3);
-            for (uint r = 0u; r < 4u; ++r) {
-                float kv = kr[r];
-                st[r][0] = fma(kv, d0, st[r][0]); st[r][1] = fma(kv, d1, st[r][1]);
-                st[r][2] = fma(kv, d2, st[r][2]); st[r][3] = fma(kv, d3, st[r][3]);
-                st[r][4] = fma(kv, d4, st[r][4]); st[r][5] = fma(kv, d5, st[r][5]);
-                st[r][6] = fma(kv, d6, st[r][6]); st[r][7] = fma(kv, d7, st[r][7]);
-            }
-        }
+                float k0 = dConv.v[k_base +  0u];
+                float k1 = dConv.v[k_base + 32u];
+                float k2 = dConv.v[k_base + 64u];
+                float k3 = dConv.v[k_base + 96u];
+                sh_k4[ls][lane] = uvec2(packHalf2x16(vec2(k0, k1)), packHalf2x16(vec2(k2, k3)));
 
-        // 3. Backward CS=8 steps (ZERO barriers, ZERO atomic contention!)
-        for (int si = int(clen) - 1; si >= 0; --si) {
-            uint s = uint(si);
-            uint t = b_tok_off + t0_loc + s;
-            uint row_base = t * 8192u;
-            uint q_base   = row_base + hk * 128u + lane;
+                float decay = exp(G.v[t * pc.u1 + h]);
+                float beta  = Beta.v[t * pc.u1 + h];
+                c_decay[ls] = decay;
+                c_beta[ls]  = beta;
 
-            float q0 = dConv.v[q_base +  0u] * inv_sqrt_d;
-            float q1 = dConv.v[q_base + 32u] * inv_sqrt_d;
-            float q2 = dConv.v[q_base + 64u] * inv_sqrt_d;
-            float q3 = dConv.v[q_base + 96u] * inv_sqrt_d;
+                for (uint r = 0u; r < 4u; ++r) {
+                    for (uint j = 0u; j < 8u; ++j) st[r][j] *= decay;
+                    sh_Sdec[ls][lane][r] = uvec4(
+                        packHalf2x16(vec2(st[r][0], st[r][1])),
+                        packHalf2x16(vec2(st[r][2], st[r][3])),
+                        packHalf2x16(vec2(st[r][4], st[r][5])),
+                        packHalf2x16(vec2(st[r][6], st[r][7]))
+                    );
+                }
 
-            uvec2 pk = sh_k4[s][lane];
-            vec2 k01 = unpackHalf2x16(pk.x);
-            vec2 k23 = unpackHalf2x16(pk.y);
-            float k0 = k01.x, k1 = k01.y, k2 = k23.x, k3 = k23.y;
+                float kv0 = subgroupAdd(fma(st[0][0], k0, fma(st[1][0], k1, fma(st[2][0], k2, st[3][0] * k3))));
+                float kv1 = subgroupAdd(fma(st[0][1], k0, fma(st[1][1], k1, fma(st[2][1], k2, st[3][1] * k3))));
+                float kv2 = subgroupAdd(fma(st[0][2], k0, fma(st[1][2], k1, fma(st[2][2], k2, st[3][2] * k3))));
+                float kv3 = subgroupAdd(fma(st[0][3], k0, fma(st[1][3], k1, fma(st[2][3], k2, st[3][3] * k3))));
+                float kv4 = subgroupAdd(fma(st[0][4], k0, fma(st[1][4], k1, fma(st[2][4], k2, st[3][4] * k3))));
+                float kv5 = subgroupAdd(fma(st[0][5], k0, fma(st[1][5], k1, fma(st[2][5], k2, st[3][5] * k3))));
+                float kv6 = subgroupAdd(fma(st[0][6], k0, fma(st[1][6], k1, fma(st[2][6], k2, st[3][6] * k3))));
+                float kv7 = subgroupAdd(fma(st[0][7], k0, fma(st[1][7], k1, fma(st[2][7], k2, st[3][7] * k3))));
 
-            float decay = c_decay[s];
-            float beta  = c_beta[s];
+                float v_me  = (lane < 8u) ? QKV.v[row_base + 4096u + h * 128u + v_off + lane] : 0.0;
+                float do_me = (lane < 8u) ? dOut.v[t * 4096u + h * 128u + v_off + lane]       : 0.0;
+                float kv_me = (lane == 0u) ? kv0 : (lane == 1u) ? kv1 : (lane == 2u) ? kv2 : (lane == 3u) ? kv3 :
+                              (lane == 4u) ? kv4 : (lane == 5u) ? kv5 : (lane == 6u) ? kv6 : kv7;
+                float del_me = (v_me - kv_me) * beta;
 
-            float del_me = ldel[s];
-            float do_me  = ldo[s];
-            float dl0 = subgroupBroadcast(del_me, 0u); float dl1 = subgroupBroadcast(del_me, 1u);
-            float dl2 = subgroupBroadcast(del_me, 2u); float dl3 = subgroupBroadcast(del_me, 3u);
-            float dl4 = subgroupBroadcast(del_me, 4u); float dl5 = subgroupBroadcast(del_me, 5u);
-            float dl6 = subgroupBroadcast(del_me, 6u); float dl7 = subgroupBroadcast(del_me, 7u);
+                if (lane < 8u) {
+                    lv[ls]   = v_me;
+                    lkv[ls]  = kv_me;
+                    ldel[ls] = del_me;
+                    ldo[ls]  = do_me;
+                }
 
-            float o0 = subgroupBroadcast(do_me, 0u); float o1 = subgroupBroadcast(do_me, 1u);
-            float o2 = subgroupBroadcast(do_me, 2u); float o3 = subgroupBroadcast(do_me, 3u);
-            float o4 = subgroupBroadcast(do_me, 4u); float o5 = subgroupBroadcast(do_me, 5u);
-            float o6 = subgroupBroadcast(do_me, 6u); float o7 = subgroupBroadcast(do_me, 7u);
+                float d0 = subgroupBroadcast(del_me, 0u); float d1 = subgroupBroadcast(del_me, 1u);
+                float d2 = subgroupBroadcast(del_me, 2u); float d3 = subgroupBroadcast(del_me, 3u);
+                float d4 = subgroupBroadcast(del_me, 4u); float d5 = subgroupBroadcast(del_me, 5u);
+                float d6 = subgroupBroadcast(del_me, 6u); float d7 = subgroupBroadcast(del_me, 7u);
 
-            float qr[4] = float[4](q0, q1, q2, q3);
-            float kr[4] = float[4](k0, k1, k2, k3);
-            float dq_p[4];
-            float sd_cache[4][8];
-
-            for (uint r = 0u; r < 4u; ++r) {
-                uvec4 sp = sh_Sdec[s][lane][r];
-                vec2 s01 = unpackHalf2x16(sp.x); vec2 s23 = unpackHalf2x16(sp.y);
-                vec2 s45 = unpackHalf2x16(sp.z); vec2 s67 = unpackHalf2x16(sp.w);
-                sd_cache[r][0] = s01.x; sd_cache[r][1] = s01.y; sd_cache[r][2] = s23.x; sd_cache[r][3] = s23.y;
-                sd_cache[r][4] = s45.x; sd_cache[r][5] = s45.y; sd_cache[r][6] = s67.x; sd_cache[r][7] = s67.y;
-
-                float kv = kr[r];
-                float qv = qr[r];
-                float acc_dq = 0.0;
-                acc_dq = fma(fma(kv, dl0, s01.x), o0, acc_dq); dS[r][0] = fma(qv, o0, dS[r][0]);
-                acc_dq = fma(fma(kv, dl1, s01.y), o1, acc_dq); dS[r][1] = fma(qv, o1, dS[r][1]);
-                acc_dq = fma(fma(kv, dl2, s23.x), o2, acc_dq); dS[r][2] = fma(qv, o2, dS[r][2]);
-                acc_dq = fma(fma(kv, dl3, s23.y), o3, acc_dq); dS[r][3] = fma(qv, o3, dS[r][3]);
-                acc_dq = fma(fma(kv, dl4, s45.x), o4, acc_dq); dS[r][4] = fma(qv, o4, dS[r][4]);
-                acc_dq = fma(fma(kv, dl5, s45.y), o5, acc_dq); dS[r][5] = fma(qv, o5, dS[r][5]);
-                acc_dq = fma(fma(kv, dl6, s67.x), o6, acc_dq); dS[r][6] = fma(qv, o6, dS[r][6]);
-                acc_dq = fma(fma(kv, dl7, s67.y), o7, acc_dq); dS[r][7] = fma(qv, o7, dS[r][7]);
-                dq_p[r] = acc_dq;
+                float kr[4] = float[4](k0, k1, k2, k3);
+                for (uint r = 0u; r < 4u; ++r) {
+                    float kv = kr[r];
+                    st[r][0] = fma(kv, d0, st[r][0]); st[r][1] = fma(kv, d1, st[r][1]);
+                    st[r][2] = fma(kv, d2, st[r][2]); st[r][3] = fma(kv, d3, st[r][3]);
+                    st[r][4] = fma(kv, d4, st[r][4]); st[r][5] = fma(kv, d5, st[r][5]);
+                    st[r][6] = fma(kv, d6, st[r][6]); st[r][7] = fma(kv, d7, st[r][7]);
+                }
             }
 
-            // Compute dd[0..7] via hardware subgroupAdd (ZERO barriers!)
-            float dd0 = subgroupAdd(fma(dS[0][0], k0, fma(dS[1][0], k1, fma(dS[2][0], k2, dS[3][0] * k3))));
-            float dd1 = subgroupAdd(fma(dS[0][1], k0, fma(dS[1][1], k1, fma(dS[2][1], k2, dS[3][1] * k3))));
-            float dd2 = subgroupAdd(fma(dS[0][2], k0, fma(dS[1][2], k1, fma(dS[2][2], k2, dS[3][2] * k3))));
-            float dd3 = subgroupAdd(fma(dS[0][3], k0, fma(dS[1][3], k1, fma(dS[2][3], k2, dS[3][3] * k3))));
-            float dd4 = subgroupAdd(fma(dS[0][4], k0, fma(dS[1][4], k1, fma(dS[2][4], k2, dS[3][4] * k3))));
-            float dd5 = subgroupAdd(fma(dS[0][5], k0, fma(dS[1][5], k1, fma(dS[2][5], k2, dS[3][5] * k3))));
-            float dd6 = subgroupAdd(fma(dS[0][6], k0, fma(dS[1][6], k1, fma(dS[2][6], k2, dS[3][6] * k3))));
-            float dd7 = subgroupAdd(fma(dS[0][7], k0, fma(dS[1][7], k1, fma(dS[2][7], k2, dS[3][7] * k3))));
+            // Backward active sub-chunk (4 steps, ZERO barriers!)
+            for (int lsi = int(sub_len) - 1; lsi >= 0; --lsi) {
+                uint ls = uint(lsi);
+                uint t = b_tok_off + t0_loc + sub_start + ls;
+                uint row_base = t * 8192u;
+                uint q_base   = row_base + hk * 128u + lane;
 
-            float dd_me = (lane == 0u) ? dd0 : (lane == 1u) ? dd1 : (lane == 2u) ? dd2 : (lane == 3u) ? dd3 :
-                          (lane == 4u) ? dd4 : (lane == 5u) ? dd5 : (lane == 6u) ? dd6 : dd7;
-            float dv_me = dd_me * beta;
-            if (lane < 8u) {
-                dConv.v[row_base + 4096u + h * 128u + v_off + lane] = dv_me;
-            }
-            float db_me = (lane < 8u) ? (dd_me * (lv[s] - lkv[s])) : 0.0;
-            float db_sum = subgroupAdd(db_me);
+                float q0 = dConv.v[q_base +  0u] * inv_sqrt_d;
+                float q1 = dConv.v[q_base + 32u] * inv_sqrt_d;
+                float q2 = dConv.v[q_base + 64u] * inv_sqrt_d;
+                float q3 = dConv.v[q_base + 96u] * inv_sqrt_d;
 
-            float dk0 = -dd0 * beta; float dk1 = -dd1 * beta; float dk2 = -dd2 * beta; float dk3 = -dd3 * beta;
-            float dk4 = -dd4 * beta; float dk5 = -dd5 * beta; float dk6 = -dd6 * beta; float dk7 = -dd7 * beta;
+                uvec2 pk = sh_k4[ls][lane];
+                vec2 k01 = unpackHalf2x16(pk.x);
+                vec2 k23 = unpackHalf2x16(pk.y);
+                float k0 = k01.x, k1 = k01.y, k2 = k23.x, k3 = k23.y;
 
-            float dg_lane = 0.0;
-            uint pbase = ((t * pc.u1 + h) * 16u + v_blk) * 256u;
+                float decay = c_decay[ls];
+                float beta  = c_beta[ls];
 
-            for (uint r = 0u; r < 4u; ++r) {
-                float kv = kr[r];
-                float acc_dk = 0.0;
-                float ds;
-                acc_dk = fma(dS[r][0], dl0, fma(sd_cache[r][0], dk0, acc_dk)); ds = fma(kv, dk0, dS[r][0]); dg_lane = fma(ds, sd_cache[r][0], dg_lane); dS[r][0] = ds * decay;
-                acc_dk = fma(dS[r][1], dl1, fma(sd_cache[r][1], dk1, acc_dk)); ds = fma(kv, dk1, dS[r][1]); dg_lane = fma(ds, sd_cache[r][1], dg_lane); dS[r][1] = ds * decay;
-                acc_dk = fma(dS[r][2], dl2, fma(sd_cache[r][2], dk2, acc_dk)); ds = fma(kv, dk2, dS[r][2]); dg_lane = fma(ds, sd_cache[r][2], dg_lane); dS[r][2] = ds * decay;
-                acc_dk = fma(dS[r][3], dl3, fma(sd_cache[r][3], dk3, acc_dk)); ds = fma(kv, dk3, dS[r][3]); dg_lane = fma(ds, sd_cache[r][3], dg_lane); dS[r][3] = ds * decay;
-                acc_dk = fma(dS[r][4], dl4, fma(sd_cache[r][4], dk4, acc_dk)); ds = fma(kv, dk4, dS[r][4]); dg_lane = fma(ds, sd_cache[r][4], dg_lane); dS[r][4] = ds * decay;
-                acc_dk = fma(dS[r][5], dl5, fma(sd_cache[r][5], dk5, acc_dk)); ds = fma(kv, dk5, dS[r][5]); dg_lane = fma(ds, sd_cache[r][5], dg_lane); dS[r][5] = ds * decay;
-                acc_dk = fma(dS[r][6], dl6, fma(sd_cache[r][6], dk6, acc_dk)); ds = fma(kv, dk6, dS[r][6]); dg_lane = fma(ds, sd_cache[r][6], dg_lane); dS[r][6] = ds * decay;
-                acc_dk = fma(dS[r][7], dl7, fma(sd_cache[r][7], dk7, acc_dk)); ds = fma(kv, dk7, dS[r][7]); dg_lane = fma(ds, sd_cache[r][7], dg_lane); dS[r][7] = ds * decay;
+                float del_me = ldel[ls];
+                float do_me  = ldo[ls];
+                float dl0 = subgroupBroadcast(del_me, 0u); float dl1 = subgroupBroadcast(del_me, 1u);
+                float dl2 = subgroupBroadcast(del_me, 2u); float dl3 = subgroupBroadcast(del_me, 3u);
+                float dl4 = subgroupBroadcast(del_me, 4u); float dl5 = subgroupBroadcast(del_me, 5u);
+                float dl6 = subgroupBroadcast(del_me, 6u); float dl7 = subgroupBroadcast(del_me, 7u);
 
-                dPart.v[pbase + (lane + r * 32u)]        = float16_t(dq_p[r]);
-                dPart.v[pbase + 128u + (lane + r * 32u)] = float16_t(acc_dk);
-            }
+                float o0 = subgroupBroadcast(do_me, 0u); float o1 = subgroupBroadcast(do_me, 1u);
+                float o2 = subgroupBroadcast(do_me, 2u); float o3 = subgroupBroadcast(do_me, 3u);
+                float o4 = subgroupBroadcast(do_me, 4u); float o5 = subgroupBroadcast(do_me, 5u);
+                float o6 = subgroupBroadcast(do_me, 6u); float o7 = subgroupBroadcast(do_me, 7u);
 
-            float dg_tot = subgroupAdd(dg_lane);
-            if (lane == 0u) {
-                uint bg_idx = ((t * pc.u1 + h) * 16u + v_blk) * 2u;
-                dBGp.v[bg_idx + 0u] = db_sum;
-                dBGp.v[bg_idx + 1u] = dg_tot;
+                float qr[4] = float[4](q0, q1, q2, q3);
+                float kr[4] = float[4](k0, k1, k2, k3);
+                float dq_p[4];
+                float sd_cache[4][8];
+
+                for (uint r = 0u; r < 4u; ++r) {
+                    uvec4 sp = sh_Sdec[ls][lane][r];
+                    vec2 s01 = unpackHalf2x16(sp.x); vec2 s23 = unpackHalf2x16(sp.y);
+                    vec2 s45 = unpackHalf2x16(sp.z); vec2 s67 = unpackHalf2x16(sp.w);
+                    sd_cache[r][0] = s01.x; sd_cache[r][1] = s01.y; sd_cache[r][2] = s23.x; sd_cache[r][3] = s23.y;
+                    sd_cache[r][4] = s45.x; sd_cache[r][5] = s45.y; sd_cache[r][6] = s67.x; sd_cache[r][7] = s67.y;
+
+                    float kv = kr[r];
+                    float qv = qr[r];
+                    float acc_dq = 0.0;
+                    acc_dq = fma(fma(kv, dl0, s01.x), o0, acc_dq); dS[r][0] = fma(qv, o0, dS[r][0]);
+                    acc_dq = fma(fma(kv, dl1, s01.y), o1, acc_dq); dS[r][1] = fma(qv, o1, dS[r][1]);
+                    acc_dq = fma(fma(kv, dl2, s23.x), o2, acc_dq); dS[r][2] = fma(qv, o2, dS[r][2]);
+                    acc_dq = fma(fma(kv, dl3, s23.y), o3, acc_dq); dS[r][3] = fma(qv, o3, dS[r][3]);
+                    acc_dq = fma(fma(kv, dl4, s45.x), o4, acc_dq); dS[r][4] = fma(qv, o4, dS[r][4]);
+                    acc_dq = fma(fma(kv, dl5, s45.y), o5, acc_dq); dS[r][5] = fma(qv, o5, dS[r][5]);
+                    acc_dq = fma(fma(kv, dl6, s67.x), o6, acc_dq); dS[r][6] = fma(qv, o6, dS[r][6]);
+                    acc_dq = fma(fma(kv, dl7, s67.y), o7, acc_dq); dS[r][7] = fma(qv, o7, dS[r][7]);
+                    dq_p[r] = acc_dq;
+                }
+
+                float dd0 = subgroupAdd(fma(dS[0][0], k0, fma(dS[1][0], k1, fma(dS[2][0], k2, dS[3][0] * k3))));
+                float dd1 = subgroupAdd(fma(dS[0][1], k0, fma(dS[1][1], k1, fma(dS[2][1], k2, dS[3][1] * k3))));
+                float dd2 = subgroupAdd(fma(dS[0][2], k0, fma(dS[1][2], k1, fma(dS[2][2], k2, dS[3][2] * k3))));
+                float dd3 = subgroupAdd(fma(dS[0][3], k0, fma(dS[1][3], k1, fma(dS[2][3], k2, dS[3][3] * k3))));
+                float dd4 = subgroupAdd(fma(dS[0][4], k0, fma(dS[1][4], k1, fma(dS[2][4], k2, dS[3][4] * k3))));
+                float dd5 = subgroupAdd(fma(dS[0][5], k0, fma(dS[1][5], k1, fma(dS[2][5], k2, dS[3][5] * k3))));
+                float dd6 = subgroupAdd(fma(dS[0][6], k0, fma(dS[1][6], k1, fma(dS[2][6], k2, dS[3][6] * k3))));
+                float dd7 = subgroupAdd(fma(dS[0][7], k0, fma(dS[1][7], k1, fma(dS[2][7], k2, dS[3][7] * k3))));
+
+                float dd_me = (lane == 0u) ? dd0 : (lane == 1u) ? dd1 : (lane == 2u) ? dd2 : (lane == 3u) ? dd3 :
+                              (lane == 4u) ? dd4 : (lane == 5u) ? dd5 : (lane == 6u) ? dd6 : dd7;
+                float dv_me = dd_me * beta;
+                if (lane < 8u) {
+                    dConv.v[row_base + 4096u + h * 128u + v_off + lane] = dv_me;
+                }
+                float db_me = (lane < 8u) ? (dd_me * (lv[ls] - lkv[ls])) : 0.0;
+                float db_sum = subgroupAdd(db_me);
+
+                float dk0 = -dd0 * beta; float dk1 = -dd1 * beta; float dk2 = -dd2 * beta; float dk3 = -dd3 * beta;
+                float dk4 = -dd4 * beta; float dk5 = -dd5 * beta; float dk6 = -dd6 * beta; float dk7 = -dd7 * beta;
+
+                float dg_lane = 0.0;
+                uint pbase = ((t * pc.u1 + h) * 16u + v_blk) * 256u;
+
+                for (uint r = 0u; r < 4u; ++r) {
+                    float kv = kr[r];
+                    float acc_dk = 0.0;
+                    float ds;
+                    acc_dk = fma(dS[r][0], dl0, fma(sd_cache[r][0], dk0, acc_dk)); ds = fma(kv, dk0, dS[r][0]); dg_lane = fma(ds, sd_cache[r][0], dg_lane); dS[r][0] = ds * decay;
+                    acc_dk = fma(dS[r][1], dl1, fma(sd_cache[r][1], dk1, acc_dk)); ds = fma(kv, dk1, dS[r][1]); dg_lane = fma(ds, sd_cache[r][1], dg_lane); dS[r][1] = ds * decay;
+                    acc_dk = fma(dS[r][2], dl2, fma(sd_cache[r][2], dk2, acc_dk)); ds = fma(kv, dk2, dS[r][2]); dg_lane = fma(ds, sd_cache[r][2], dg_lane); dS[r][2] = ds * decay;
+                    acc_dk = fma(dS[r][3], dl3, fma(sd_cache[r][3], dk3, acc_dk)); ds = fma(kv, dk3, dS[r][3]); dg_lane = fma(ds, sd_cache[r][3], dg_lane); dS[r][3] = ds * decay;
+                    acc_dk = fma(dS[r][4], dl4, fma(sd_cache[r][4], dk4, acc_dk)); ds = fma(kv, dk4, dS[r][4]); dg_lane = fma(ds, sd_cache[r][4], dg_lane); dS[r][4] = ds * decay;
+                    acc_dk = fma(dS[r][5], dl5, fma(sd_cache[r][5], dk5, acc_dk)); ds = fma(kv, dk5, dS[r][5]); dg_lane = fma(ds, sd_cache[r][5], dg_lane); dS[r][5] = ds * decay;
+                    acc_dk = fma(dS[r][6], dl6, fma(sd_cache[r][6], dk6, acc_dk)); ds = fma(kv, dk6, dS[r][6]); dg_lane = fma(ds, sd_cache[r][6], dg_lane); dS[r][6] = ds * decay;
+                    acc_dk = fma(dS[r][7], dl7, fma(sd_cache[r][7], dk7, acc_dk)); ds = fma(kv, dk7, dS[r][7]); dg_lane = fma(ds, sd_cache[r][7], dg_lane); dS[r][7] = ds * decay;
+
+                    dPart.v[pbase + (lane + r * 32u)]        = float16_t(dq_p[r]);
+                    dPart.v[pbase + 128u + (lane + r * 32u)] = float16_t(acc_dk);
+                }
+
+                float dg_tot = subgroupAdd(dg_lane);
+                if (lane == 0u) {
+                    uint bg_idx = ((t * pc.u1 + h) * 16u + v_blk) * 2u;
+                    dBGp.v[bg_idx + 0u] = db_sum;
+                    dBGp.v[bg_idx + 1u] = dg_tot;
+                }
             }
         }
     }

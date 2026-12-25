@@ -58,6 +58,7 @@ struct PushConstGqaBwd {
     float    scale;
     uint32_t causal;
     uint32_t mode;       // 0 = compute dQ, 1 = compute dK/dV
+    uint64_t di_ptr;     // optional [B*H*S] fp32 D_i = dot(dO, O) cache (0 = recompute in mode 1)
 };
 static_assert(sizeof(PushConstGqaBwd) <= 128, "PushConstGqaBwd must fit in 128B");
 

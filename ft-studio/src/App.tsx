@@ -1,1157 +1,1006 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   Cpu,
+  Download,
   FolderOpen,
-  Gauge,
-  History,
-  Layers,
   Play,
   RefreshCw,
-  ShieldCheck,
   Sliders,
   Square,
-  Terminal,
-  Trash2,
-  Zap,
+  Thermometer,
 } from "lucide-react";
-import {
-  CsvMetricRow,
+import { SimpleLineChart } from "./components/Charts";
+import type {
+  BenchmarkModelSummary,
   EnvInfo,
   EpochSummary,
-  FmrLayerState,
+  ExportResult,
   GpuInfo,
   LogEntry,
-  LoraExportInfo,
   MetricPoint,
-  ProfileMetrics,
-  TrainConfig,
+  SystemTelemetry,
+  TelemetryPoint,
 } from "./types";
-import { LayerHeatmap, MetricChart } from "./components/Charts";
 
-type TabId = "tune" | "profiler" | "history" | "verify";
+type Tab = "tune" | "monitor";
+type CompletionStage = "idle" | "ask_bench" | "running_bench" | "bench_done" | "export" | "exported";
 
-const BASELINE_TPS = 69.1;
-
-interface Preset {
-  id: string;
-  name: string;
-  badge: string;
-  sub: string;
-  patch: Partial<TrainConfig>;
-}
-
-const PRESETS: Preset[] = [
-  {
-    id: "balanced",
-    name: "Balanced 50%",
-    badge: "15.5×",
-    sub: "16/32 freeze · ~1,074 tok/s",
-    patch: {
-      batch_size: 2,
-      grad_accum: 2,
-      prefix_freeze: 16,
-      topk_capacity: 384,
-      use_fmr_2stage: true,
-      use_topk: true,
-    },
-  },
-  {
-    id: "turbo20",
-    name: "Turbo 20x",
-    badge: "20.0×",
-    sub: "20/32 freeze · ~1,377 tok/s",
-    patch: {
-      batch_size: 2,
-      grad_accum: 2,
-      prefix_freeze: 20,
-      topk_capacity: 384,
-      use_fmr_2stage: true,
-      use_topk: true,
-    },
-  },
-  {
-    id: "ultra27",
-    name: "Ultra 27x",
-    badge: "27.6×",
-    sub: "24/32 freeze · ~1,905 tok/s",
-    patch: {
-      batch_size: 2,
-      grad_accum: 2,
-      prefix_freeze: 24,
-      topk_capacity: 384,
-      use_fmr_2stage: true,
-      use_topk: true,
-    },
-  },
-  {
-    id: "dense",
-    name: "Full 32L Dense",
-    badge: "8.1×",
-    sub: "0% freeze · ~558 tok/s",
-    patch: {
-      batch_size: 2,
-      grad_accum: 2,
-      prefix_freeze: 0,
-      use_fmr_2stage: false,
-      use_topk: false,
-    },
-  },
+const EXPORT_FORMATS = [
+  { id: "gguf", quant: "Q4_K_M", name: "GGUF Q4_K_M", desc: "バランス重視・推奨（約4.8 bit）" },
+  { id: "gguf", quant: "Q4_0", name: "GGUF Q4_0", desc: "高速・省メモリ（4.0 bit）" },
+  { id: "gguf", quant: "Q5_K_M", name: "GGUF Q5_K_M", desc: "高品質量子化（約5.7 bit）" },
+  { id: "gguf", quant: "Q6_K", name: "GGUF Q6_K", desc: "高精度（約6.6 bit）" },
+  { id: "gguf", quant: "Q8_0", name: "GGUF Q8_0", desc: "ほぼ無劣化（8.0 bit）" },
+  { id: "gguf", quant: "F16", name: "GGUF F16", desc: "半精度フル（16 bit）" },
+  { id: "safetensors", quant: "LoRA_FP32", name: "Safetensors (LoRA)", desc: "差分アダプタのみ" },
+  { id: "safetensors", quant: "Merged_BF16", name: "Safetensors (統合済み)", desc: "ベース重みにマージ" },
 ];
 
+function formatDuration(sec: number): string {
+  if (!isFinite(sec) || sec <= 0) return "--";
+  const s = Math.round(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}時間${m}分`;
+  if (m > 0) return `${m}分${r}秒`;
+  return `${r}秒`;
+}
+
 export default function App() {
-  const [tab, setTab] = useState<TabId>("tune");
+  const [tab, setTab] = useState<Tab>("tune");
   const [env, setEnv] = useState<EnvInfo | null>(null);
   const [gpu, setGpu] = useState<GpuInfo | null>(null);
-  const [gpuError, setGpuError] = useState<string>("");
+  const [probing, setProbing] = useState(false);
 
-  const [activePreset, setActivePreset] = useState<string>("turbo20");
-  const [cfg, setCfg] = useState<TrainConfig>({
-    shft_bin: "build/shft.exe",
-    model_dir: "",
-    data_dir: "data_qwen35",
-    out_dir: "outputs_ft_studio",
-    seq_len: 512,
-    batch_size: 2,
-    grad_accum: 2,
-    epochs: 2,
-    train_samples: 128,
-    val_samples: 32,
-    lr: 1.5e-4,
-    prefix_freeze: 20,
-    topk_capacity: 384,
-    use_fmr_2stage: true,
-    use_topk: true,
-    validate: false,
-  });
+  // Form state
+  const [projectName, setProjectName] = useState("qwen35-sft-run");
+  const [projectFolder, setProjectFolder] = useState("");
+  const [modelPath, setModelPath] = useState("");
+  const [datasetPath, setDatasetPath] = useState("");
+  const [contextLen, setContextLen] = useState(2048);
+  const [epochs, setEpochs] = useState(2);
+  const [lr, setLr] = useState(0.0002);
 
+  // SHFT settings
+  const [useFmr2Stage, setUseFmr2Stage] = useState(true);
+  const [prefixFreeze, setPrefixFreeze] = useState(0); // 0 = auto dynamic
+  const [useTopk, setUseTopk] = useState(true);
+  const [topkRatio, setTopkRatio] = useState(75);
+  const [batchSize, setBatchSize] = useState(1);
+  const [gradAccum, setGradAccum] = useState(4);
+  const [trainSamples, setTrainSamples] = useState(128);
+  const [valSamples, setValSamples] = useState(32);
+
+  // Training state
   const [running, setRunning] = useState(false);
-  const [runMode, setRunMode] = useState("idle");
-  const [logs, setLogs] = useState<LogEntry[]>([]);
   const [metrics, setMetrics] = useState<MetricPoint[]>([]);
-  const [epochs, setEpochs] = useState<EpochSummary[]>([]);
+  const [epochsDone, setEpochsDone] = useState<EpochSummary[]>([]);
   const [evalBefore, setEvalBefore] = useState<{ val_loss: number; val_ppl: number } | null>(null);
-  const [fmrLayers, setFmrLayers] = useState<FmrLayerState[]>([]);
-  const [profile, setProfile] = useState<ProfileMetrics | null>(null);
-  const [profSeq, setProfSeq] = useState(512);
-  const [profBatch, setProfBatch] = useState(2);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const logIdRef = useRef(0);
+  const logBoxRef = useRef<HTMLDivElement>(null);
 
-  const [exportsList, setExportsList] = useState<LoraExportInfo[]>([]);
-  const [selectedExport, setSelectedExport] = useState<LoraExportInfo | null>(null);
-  const [historyMetrics, setHistoryMetrics] = useState<MetricPoint[]>([]);
-  const [verifyValidate, setVerifyValidate] = useState(true);
+  // Post-training flow
+  const [completionStage, setCompletionStage] = useState<CompletionStage>("idle");
+  const [benchResults, setBenchResults] = useState<Record<string, BenchmarkModelSummary> | null>(null);
+  const [benchError, setBenchError] = useState<string | null>(null);
+  const [selectedExport, setSelectedExport] = useState(0);
+  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
+  const [lastOutDir, setLastOutDir] = useState("");
 
-  const logIdRef = useRef(1);
-  const consoleEndRef = useRef<HTMLDivElement | null>(null);
+  // System telemetry
+  const [telemetry, setTelemetry] = useState<SystemTelemetry | null>(null);
+  const [telHistory, setTelHistory] = useState<TelemetryPoint[]>([]);
+  const telIdxRef = useRef(0);
 
   const pushLog = (level: LogEntry["level"], text: string) => {
-    const id = logIdRef.current++;
-    setLogs((prev) => {
-      const next = [...prev, { id, level, text }];
-      return next.length > 600 ? next.slice(next.length - 600) : next;
-    });
+    const id = ++logIdRef.current;
+    setLogs((prev) => [...prev.slice(-299), { id, level, text }]);
   };
 
-  const refreshExports = async () => {
-    try {
-      const list = await invoke<LoraExportInfo[]>("list_lora_exports");
-      setExportsList(list);
-    } catch {
-      // ignore
-    }
-  };
-
-  const refreshGpu = async (binPath: string) => {
-    setGpuError("");
-    try {
-      const info = await invoke<GpuInfo>("probe_gpu", { shftBin: binPath });
-      setGpu(info);
-    } catch (e) {
-      setGpuError(String(e));
-    }
-  };
-
+  // Init env + probe GPU
   useEffect(() => {
     (async () => {
       try {
         const e = await invoke<EnvInfo>("detect_environment");
         setEnv(e);
-        setCfg((prev) => ({
-          ...prev,
-          shft_bin: e.shft_bin,
-          model_dir: e.default_model_dir || prev.model_dir,
-          data_dir: e.default_data_dir || prev.data_dir,
-          out_dir: e.default_out_dir || prev.out_dir,
-        }));
+        setProjectFolder(e.default_out_dir);
+        if (e.default_model_dir) setModelPath(e.default_model_dir);
+        if (e.default_data_dir) setDatasetPath(e.default_data_dir);
         if (e.shft_found) {
-          refreshGpu(e.shft_bin);
+          setProbing(true);
+          try {
+            const g = await invoke<GpuInfo>("probe_gpu", { shftBin: e.shft_bin });
+            setGpu(g);
+          } finally {
+            setProbing(false);
+          }
         }
-        refreshExports();
       } catch (err) {
-        pushLog("err", `[FT Studio] Environment probe error: ${err}`);
+        pushLog("err", `初期化エラー: ${String(err)}`);
       }
     })();
+  }, []);
 
-    const unsubs: Array<Promise<() => void>> = [];
-
-    unsubs.push(
-      listen<{ level: LogEntry["level"]; text: string }>("shft-log", (ev) => {
-        pushLog(ev.payload.level, ev.payload.text);
-      })
-    );
-    unsubs.push(
-      listen<{ running: boolean; mode: string; exit_code: number | null }>("shft-status", (ev) => {
-        setRunning(ev.payload.running);
-        setRunMode(ev.payload.running ? ev.payload.mode : "idle");
-        if (!ev.payload.running) {
-          refreshExports();
-          if (ev.payload.exit_code === 0) {
-            pushLog("success", `[FT Studio] Job (${ev.payload.mode}) completed successfully.`);
-          } else if (ev.payload.exit_code !== null && ev.payload.exit_code !== -1) {
-            pushLog("err", `[FT Studio] Job exited with code ${ev.payload.exit_code}.`);
-          }
-        }
-      })
-    );
-    unsubs.push(
-      listen<Omit<MetricPoint, "globalStep">>("shft-metric", (ev) => {
-        setMetrics((prev) => [...prev, { ...ev.payload, globalStep: prev.length + 1 }]);
-      })
-    );
-    unsubs.push(
-      listen<EpochSummary>("shft-epoch", (ev) => {
-        setEpochs((prev) => [...prev, ev.payload]);
-      })
-    );
-    unsubs.push(
-      listen<{ val_loss: number; val_ppl: number }>("shft-eval-before", (ev) => {
-        setEvalBefore(ev.payload);
-      })
-    );
-    unsubs.push(
-      listen<FmrLayerState>("shft-fmr-layer", (ev) => {
-        setFmrLayers((prev) => {
-          const idx = prev.findIndex((x) => x.layer === ev.payload.layer);
-          if (idx >= 0) {
-            const copy = [...prev];
-            copy[idx] = ev.payload;
-            return copy;
-          }
-          return [...prev, ev.payload];
-        });
-      })
-    );
-    unsubs.push(
-      listen<ProfileMetrics>("shft-profile", (ev) => {
-        setProfile(ev.payload);
-      })
-    );
-
+  // Poll real-time telemetry every 2.5s
+  useEffect(() => {
+    let active = true;
+    const poll = async () => {
+      try {
+        const t = await invoke<SystemTelemetry>("get_system_telemetry");
+        if (!active) return;
+        setTelemetry(t);
+        const idx = ++telIdxRef.current;
+        const now = new Date();
+        const label = `${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
+        setTelHistory((prev) => [...prev.slice(-59), { ...t, idx, label }]);
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    poll();
+    const id = window.setInterval(poll, 2500);
     return () => {
-      unsubs.forEach((p) => p.then((fn) => fn()));
+      active = false;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  // Listen to Tauri streaming events
+  useEffect(() => {
+    const unlisteners: Array<() => void> = [];
+    (async () => {
+      unlisteners.push(
+        await listen<{ level: LogEntry["level"]; text: string }>("shft-log", (ev) => {
+          pushLog(ev.payload.level, ev.payload.text);
+        })
+      );
+      unlisteners.push(
+        await listen<Omit<MetricPoint, "globalStep">>("shft-metric", (ev) => {
+          setMetrics((prev) => [...prev, { ...ev.payload, globalStep: prev.length + 1 }]);
+        })
+      );
+      unlisteners.push(
+        await listen<EpochSummary>("shft-epoch-summary", (ev) => {
+          setEpochsDone((prev) => [...prev, ev.payload]);
+        })
+      );
+      unlisteners.push(
+        await listen<{ val_loss: number; val_ppl: number }>("shft-eval-before", (ev) => {
+          setEvalBefore(ev.payload);
+        })
+      );
+      unlisteners.push(
+        await listen<{ running: boolean; mode: string; exit_code: number | null }>("shft-status", (ev) => {
+          setRunning(ev.payload.running);
+          if (!ev.payload.running && ev.payload.mode === "train") {
+            if (ev.payload.exit_code === 0) {
+              setCompletionStage("ask_bench");
+              pushLog("success", "チューニングが完了しました。");
+            } else {
+              pushLog("warn", `プロセス終了 (code=${ev.payload.exit_code ?? -1})`);
+            }
+          }
+        })
+      );
+    })();
+    return () => {
+      unlisteners.forEach((u) => u());
     };
   }, []);
 
   useEffect(() => {
-    consoleEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (logBoxRef.current) {
+      logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+    }
   }, [logs]);
 
-  const applyPreset = (p: Preset) => {
-    setActivePreset(p.id);
-    setCfg((prev) => ({ ...prev, ...p.patch }));
-  };
+  // Derived stats: ETA & Overfitting detection
+  const latestMetric = metrics.length > 0 ? metrics[metrics.length - 1] : null;
+  const totalEstimatedSteps = useMemo(() => {
+    const perEpoch = Math.max(1, Math.floor(trainSamples / Math.max(1, batchSize * gradAccum)));
+    return perEpoch * Math.max(1, epochs);
+  }, [trainSamples, batchSize, gradAccum, epochs]);
 
-  const pickDirectory = async (field: "model_dir" | "data_dir" | "out_dir") => {
-    const selected = await open({ directory: true, multiple: false });
-    if (typeof selected === "string" && selected.length > 0) {
-      setCfg((prev) => ({ ...prev, [field]: selected.replace(/\\/g, "/") }));
+  const progressPct = useMemo(() => {
+    if (!latestMetric) return 0;
+    return Math.min(100, (metrics.length / Math.max(1, totalEstimatedSteps)) * 100);
+  }, [latestMetric, metrics.length, totalEstimatedSteps]);
+
+  const etaSeconds = useMemo(() => {
+    if (!running || metrics.length === 0) return 0;
+    const recent = metrics.slice(-8);
+    const avgSec = recent.reduce((a, b) => a + b.step_sec, 0) / recent.length;
+    const rem = Math.max(0, totalEstimatedSteps - metrics.length);
+    return rem * avgSec;
+  }, [running, metrics, totalEstimatedSteps]);
+
+  const overfitWarning = useMemo<string | null>(() => {
+    if (epochsDone.length >= 2) {
+      const prev = epochsDone[epochsDone.length - 2];
+      const cur = epochsDone[epochsDone.length - 1];
+      if (cur.val_loss > prev.val_loss + 0.015 && cur.avg_train_loss < prev.avg_train_loss) {
+        return `過学習の兆候を検知しました（検証 Loss: ${prev.val_loss.toFixed(4)} → ${cur.val_loss.toFixed(4)} 上昇、学習 Loss: ${prev.avg_train_loss.toFixed(4)} → ${cur.avg_train_loss.toFixed(4)} 低下）。エポック数・学習率の引き下げを検討してください。`;
+      }
     }
-  };
-
-  const pickBinary = async () => {
-    const selected = await open({ directory: false, multiple: false });
-    if (typeof selected === "string" && selected.length > 0) {
-      const normalized = selected.replace(/\\/g, "/");
-      setCfg((prev) => ({ ...prev, shft_bin: normalized }));
-      refreshGpu(normalized);
+    if (evalBefore && epochsDone.length >= 1) {
+      const latest = epochsDone[epochsDone.length - 1];
+      if (latest.val_loss > evalBefore.val_loss + 0.05) {
+        return `過学習の警告：検証 Loss が学習前（${evalBefore.val_loss.toFixed(4)}）より悪化（${latest.val_loss.toFixed(4)}）しています。`;
+      }
     }
-  };
+    if (metrics.length >= 12) {
+      const early = metrics.slice(0, 4).reduce((a, b) => a + b.loss, 0) / 4;
+      const tail = metrics.slice(-4).reduce((a, b) => a + b.loss, 0) / 4;
+      const maxGnorm = Math.max(...metrics.slice(-5).map((m) => m.gnorm));
+      if (tail > early * 1.15 && maxGnorm > 5.0) {
+        return `学習不安定・発散の警告：Loss 上昇および勾配ノルムの増大（${maxGnorm.toFixed(2)}）を検知しました。`;
+      }
+    }
+    return null;
+  }, [epochsDone, evalBefore, metrics]);
 
-  const handleStartTraining = async () => {
-    setMetrics([]);
-    setEpochs([]);
-    setEvalBefore(null);
-    setFmrLayers([]);
-    setLogs([]);
+  const handleRefreshGpu = async () => {
+    if (!env?.shft_bin) return;
+    setProbing(true);
     try {
-      await invoke("start_training", { cfg });
-    } catch (e) {
-      pushLog("err", String(e));
+      const g = await invoke<GpuInfo>("probe_gpu", { shftBin: env.shft_bin });
+      setGpu(g);
+    } catch (err) {
+      pushLog("err", `デバイス再検出エラー: ${String(err)}`);
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const pickModel = async () => {
+    const sel = await open({
+      title: "モデルファイル (.gguf) を選択",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "GGUF モデル", extensions: ["gguf"] }],
+    });
+    if (typeof sel === "string") setModelPath(sel);
+  };
+
+  const pickDataset = async () => {
+    const sel = await open({
+      title: "データセット (.json / .jsonl) を選択",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "JSON / JSONL", extensions: ["json", "jsonl"] }],
+    });
+    if (typeof sel === "string") setDatasetPath(sel);
+  };
+
+  const pickProjectFolder = async () => {
+    const sel = await open({
+      title: "プロジェクトフォルダを選択",
+      multiple: false,
+      directory: true,
+    });
+    if (typeof sel === "string") setProjectFolder(sel);
+  };
+
+  const handleStart = async () => {
+    if (!env?.shft_bin) {
+      pushLog("err", "shft バイナリが見つかりません。build を実行してください。");
+      return;
+    }
+    const clampedCtx = Math.max(512, Math.min(262144, Number(contextLen) || 2048));
+    setContextLen(clampedCtx);
+
+    try {
+      const fullOut = await invoke<string>("prepare_project_dir", {
+        projectDir: projectFolder || env.default_out_dir,
+        projectName,
+      });
+      setLastOutDir(fullOut);
+      setMetrics([]);
+      setEpochsDone([]);
+      setEvalBefore(null);
+      setBenchResults(null);
+      setBenchError(null);
+      setExportResult(null);
+      setCompletionStage("idle");
+      setLogs([]);
+
+      const topkCap = Math.max(64, Math.floor(((clampedCtx * topkRatio) / 100) / 64) * 64);
+
+      await invoke("start_training", {
+        cfg: {
+          shft_bin: env.shft_bin,
+          model_dir: modelPath,
+          data_dir: datasetPath,
+          out_dir: fullOut,
+          seq_len: clampedCtx,
+          batch_size: batchSize,
+          grad_accum: gradAccum,
+          epochs,
+          train_samples: trainSamples,
+          val_samples: valSamples,
+          lr,
+          prefix_freeze: prefixFreeze,
+          topk_capacity: topkCap,
+          use_fmr_2stage: useFmr2Stage,
+          use_topk: useTopk,
+          validate: false,
+        },
+      });
+      setRunning(true);
+      pushLog("info", `チューニングを開始しました: ${fullOut}`);
+    } catch (err) {
+      pushLog("err", `開始エラー: ${String(err)}`);
     }
   };
 
   const handleStop = async () => {
     try {
       await invoke("stop_process");
-    } catch (e) {
-      pushLog("err", String(e));
+      setRunning(false);
+      pushLog("warn", "チューニングを停止しました。");
+    } catch (err) {
+      pushLog("err", `停止エラー: ${String(err)}`);
     }
   };
 
-  const handleRunProfile = async () => {
-    setProfile(null);
-    setLogs([]);
+  const handleRunBenchmark = async () => {
+    setCompletionStage("running_bench");
+    setBenchError(null);
     try {
-      await invoke("run_profile", {
-        shftBin: cfg.shft_bin,
-        modelDir: cfg.model_dir,
-        seqLen: profSeq,
-        batchSize: profBatch,
+      const res = await invoke<Record<string, BenchmarkModelSummary>>("run_benchmark_script", {
+        outDir: lastOutDir,
+        dataDir: datasetPath,
       });
-    } catch (e) {
-      pushLog("err", String(e));
+      setBenchResults(res);
+      setCompletionStage("bench_done");
+    } catch (err) {
+      setBenchError(String(err));
+      setCompletionStage("bench_done");
     }
   };
 
-  const handleRunVerify = async () => {
-    setLogs([]);
+  const handleExport = async () => {
+    const fmt = EXPORT_FORMATS[selectedExport];
     try {
-      await invoke("run_verify", {
-        shftBin: cfg.shft_bin,
-        validate: verifyValidate,
+      const res = await invoke<ExportResult>("export_adapter_package", {
+        projectDir: lastOutDir || projectFolder,
+        format: fmt.id,
+        quant: fmt.quant,
       });
-    } catch (e) {
-      pushLog("err", String(e));
+      setExportResult(res);
+      setCompletionStage("exported");
+      pushLog("success", res.message);
+    } catch (err) {
+      pushLog("err", `エクスポートエラー: ${String(err)}`);
     }
   };
-
-  const handleSelectExport = async (item: LoraExportInfo) => {
-    setSelectedExport(item);
-    if (!item.has_log) {
-      setHistoryMetrics([]);
-      return;
-    }
-    try {
-      const rows = await invoke<CsvMetricRow[]>("read_train_log", { csvPath: item.log_path });
-      setHistoryMetrics(
-        rows.map((r, i) => ({
-          globalStep: i + 1,
-          epoch: r.epoch,
-          step: r.step,
-          total_steps: rows.length,
-          stage: r.stage,
-          loss: r.loss,
-          gnorm: r.grad_norm,
-          step_sec: r.step_sec,
-          tok_per_sec: r.tok_per_sec,
-          vram_mib: r.vram_mib,
-          nan_skip: false,
-        }))
-      );
-    } catch (e) {
-      pushLog("err", String(e));
-    }
-  };
-
-  const latestMetric = metrics.length > 0 ? metrics[metrics.length - 1] : null;
-  const peakTps = useMemo(
-    () => (metrics.length > 0 ? Math.max(...metrics.map((m) => m.tok_per_sec)) : 0),
-    [metrics]
-  );
-  const latestEpoch = epochs.length > 0 ? epochs[epochs.length - 1] : null;
-
-  const effBatch = cfg.batch_size * cfg.grad_accum;
-  const tokensPerStep = effBatch * cfg.seq_len;
-  const stepsPerEpoch = Math.floor(cfg.train_samples / Math.max(1, effBatch));
-  const totalSteps = stepsPerEpoch * cfg.epochs;
-
-  const progressPct = useMemo(() => {
-    if (!latestMetric || totalSteps === 0) return 0;
-    const done = (latestMetric.epoch - 1) * latestMetric.total_steps + latestMetric.step;
-    return Math.min(100, (done / Math.max(1, cfg.epochs * latestMetric.total_steps)) * 100);
-  }, [latestMetric, totalSteps, cfg.epochs]);
 
   return (
     <div className="app-shell">
-      {/* Sidebar */}
+      {/* Minimal Sidebar: ONLY チューニング & モニター (No logo, No device card) */}
       <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-mark">FT</div>
-          <div className="brand-text">
-            <h1>FT Studio</h1>
-            <span>SHFT v4.0 · Vulkan 1.3</span>
-          </div>
-        </div>
-
-        <nav className="nav-list">
-          <button
-            className={`nav-item ${tab === "tune" ? "active" : ""}`}
-            onClick={() => setTab("tune")}
-          >
-            <Sliders size={16} />
-            <span>Fine-Tune Studio</span>
-          </button>
-          <button
-            className={`nav-item ${tab === "profiler" ? "active" : ""}`}
-            onClick={() => setTab("profiler")}
-          >
-            <Gauge size={16} />
-            <span>GPU Profiler</span>
-          </button>
-          <button
-            className={`nav-item ${tab === "history" ? "active" : ""}`}
-            onClick={() => {
-              setTab("history");
-              refreshExports();
-            }}
-          >
-            <History size={16} />
-            <span>Adapters & Logs</span>
-          </button>
-          <button
-            className={`nav-item ${tab === "verify" ? "active" : ""}`}
-            onClick={() => setTab("verify")}
-          >
-            <ShieldCheck size={16} />
-            <span>Parity & Validate</span>
-          </button>
-        </nav>
-
-        <div className="sidebar-gpu">
-          <div className="sidebar-gpu-header">
-            <span>Vulkan Device</span>
-            <div className={`gpu-dot ${gpu ? "" : "off"}`} />
-          </div>
-          <div className="gpu-name" title={gpu?.gpu_name || gpuError || "Probing..."}>
-            {gpu ? gpu.gpu_name : gpuError ? "shft binary not found" : "Detecting GPU..."}
-          </div>
-          {gpu && (
-            <div className="gpu-pills">
-              <span className="pill emerald">{gpu.vram_gib} GiB {gpu.is_uma ? "UMA" : "VRAM"}</span>
-              <span className="pill cyan">VK {gpu.api_version}</span>
-              <span className="pill">WMMA 16³</span>
-              <span className="pill">Wave32</span>
-            </div>
-          )}
-          <button
-            className="btn"
-            style={{ marginTop: 6, padding: "5px 8px", fontSize: 11 }}
-            onClick={() => refreshGpu(cfg.shft_bin)}
-          >
-            <RefreshCw size={12} /> Re-probe GPU
-          </button>
-        </div>
+        <button
+          className={`nav-item ${tab === "tune" ? "active" : ""}`}
+          onClick={() => setTab("tune")}
+        >
+          <Sliders size={17} />
+          <span>チューニング</span>
+        </button>
+        <button
+          className={`nav-item ${tab === "monitor" ? "active" : ""}`}
+          onClick={() => setTab("monitor")}
+        >
+          <Activity size={17} />
+          <span>モニター</span>
+        </button>
       </aside>
 
-      {/* Main Content */}
-      <main className="main-area">
-        <header className="topbar">
-          <div className="topbar-title">
-            <h2>
-              {tab === "tune" && "Qwen3.5-4B-Base Hybrid Fine-Tuning"}
-              {tab === "profiler" && "Vulkan Compute Kernel Profiler"}
-              {tab === "history" && "Exported LoRA Adapters & Run History"}
-              {tab === "verify" && "Engine Validation & Numerical Verification"}
-            </h2>
-            <span className="pill">MIT Open Source</span>
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <div className={`status-badge ${running ? "running" : ""}`}>
-              {running && <span className="pulse" />}
-              <span>{running ? `RUNNING · ${runMode.toUpperCase()}` : "ENGINE IDLE"}</span>
-            </div>
-            {running && (
-              <button className="btn btn-danger" style={{ padding: "5px 11px" }} onClick={handleStop}>
-                <Square size={12} fill="currentColor" /> Stop
-              </button>
-            )}
-          </div>
-        </header>
-
-        <div className="content-scroll">
-          {/* ==================== TAB 1: TUNE ==================== */}
-          {tab === "tune" && (
-            <>
-              <div className="preset-bar">
-                {PRESETS.map((p) => (
-                  <button
-                    key={p.id}
-                    className={`preset-btn ${activePreset === p.id ? "active" : ""}`}
-                    onClick={() => applyPreset(p)}
-                    disabled={running}
-                  >
-                    <div className="preset-head">
-                      <span>{p.name}</span>
-                      <span className={`pill ${p.id === "turbo20" || p.id === "ultra27" ? "emerald" : "cyan"}`}>
-                        {p.badge}
-                      </span>
-                    </div>
-                    <span className="preset-sub">{p.sub}</span>
-                  </button>
-                ))}
+      <main className="main">
+        {tab === "tune" ? (
+          <>
+            <header className="page-header">
+              <div>
+                <h1 className="page-title">チューニング</h1>
+                <p className="page-subtitle">SHFT（SparseHybrid Fine Tuning）学習設定・実行・評価・エクスポート</p>
               </div>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                {running ? (
+                  <span className="badge badge-blue">実行中</span>
+                ) : (
+                  <span className="badge">待機中</span>
+                )}
+              </div>
+            </header>
 
-              <div className="tune-grid">
-                {/* Left Config Panel */}
-                <div className="card">
-                  <div className="card-title">
-                    <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <Zap size={13} color="#10b981" /> Tuning Configuration
+            <div className="tune-grid">
+              {/* Left / Main Column */}
+              <div className="stack">
+                {/* Project & Paths */}
+                <section className="card">
+                  <h2 className="card-title">
+                    <span>プロジェクト・ファイル設定</span>
+                  </h2>
+                  <div className="stack" style={{ gap: 12 }}>
+                    <div className="form-grid-2">
+                      <div className="field">
+                        <label>プロジェクト名</label>
+                        <input
+                          type="text"
+                          value={projectName}
+                          onChange={(e) => setProjectName(e.target.value)}
+                          placeholder="my-model-sft"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>プロジェクトフォルダ（保存先）</label>
+                        <div className="input-row">
+                          <input
+                            type="text"
+                            className="mono-input"
+                            value={projectFolder}
+                            onChange={(e) => setProjectFolder(e.target.value)}
+                          />
+                          <button className="btn" onClick={pickProjectFolder}>
+                            <FolderOpen size={14} /> 選択
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="field">
+                      <label>モデルパス (.gguf)</label>
+                      <div className="input-row">
+                        <input
+                          type="text"
+                          className="mono-input"
+                          value={modelPath}
+                          onChange={(e) => setModelPath(e.target.value)}
+                          placeholder="C:/models/model.gguf"
+                        />
+                        <button className="btn" onClick={pickModel}>
+                          <FolderOpen size={14} /> 選択
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="field">
+                      <label>データセット (.json / .jsonl)</label>
+                      <div className="input-row">
+                        <input
+                          type="text"
+                          className="mono-input"
+                          value={datasetPath}
+                          onChange={(e) => setDatasetPath(e.target.value)}
+                          placeholder="C:/data/train.jsonl"
+                        />
+                        <button className="btn" onClick={pickDataset}>
+                          <FolderOpen size={14} /> 選択
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                {/* Hyperparameters & SHFT Settings */}
+                <section className="card">
+                  <h2 className="card-title">
+                    <span>学習・SHFT 設定</span>
+                  </h2>
+                  <div className="stack" style={{ gap: 14 }}>
+                    <div className="form-grid-3">
+                      <div className="field">
+                        <label>コンテキスト長</label>
+                        <input
+                          type="number"
+                          min={512}
+                          max={262144}
+                          step={512}
+                          value={contextLen}
+                          onChange={(e) => setContextLen(Number(e.target.value))}
+                        />
+                        <span className="field-hint">512 〜 262,144</span>
+                      </div>
+                      <div className="field">
+                        <label>エポック数</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={100}
+                          value={epochs}
+                          onChange={(e) => setEpochs(Number(e.target.value))}
+                        />
+                      </div>
+                      <div className="field">
+                        <label>学習率</label>
+                        <input
+                          type="number"
+                          step={0.00001}
+                          min={0.000001}
+                          value={lr}
+                          onChange={(e) => setLr(Number(e.target.value))}
+                        />
+                        <span className="field-hint">デフォルト: 0.0002</span>
+                      </div>
+                    </div>
+
+                    <div className="form-grid-3">
+                      <div className="field">
+                        <label>Prefix Freeze 層数</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={32}
+                          value={prefixFreeze}
+                          onChange={(e) => setPrefixFreeze(Number(e.target.value))}
+                        />
+                        <span className="field-hint">0 = 自動（動的決定）</span>
+                      </div>
+                      <div className="field">
+                        <label>Top-k 保持率 (%)</label>
+                        <input
+                          type="number"
+                          min={25}
+                          max={100}
+                          value={topkRatio}
+                          onChange={(e) => setTopkRatio(Number(e.target.value))}
+                        />
+                      </div>
+                      <div className="field">
+                        <label>学習 / 検証件数</label>
+                        <div className="input-row">
+                          <input
+                            type="number"
+                            min={4}
+                            value={trainSamples}
+                            onChange={(e) => setTrainSamples(Number(e.target.value))}
+                            title="学習件数"
+                          />
+                          <input
+                            type="number"
+                            min={1}
+                            value={valSamples}
+                            onChange={(e) => setValSamples(Number(e.target.value))}
+                            title="検証件数"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="form-grid-2">
+                      <div className="switch-row">
+                        <span>2段階 Freeze（FMR + IRM）</span>
+                        <input
+                          type="checkbox"
+                          checked={useFmr2Stage}
+                          onChange={(e) => setUseFmr2Stage(e.target.checked)}
+                        />
+                      </div>
+                      <div className="switch-row">
+                        <span>Top-k トークンスパース化</span>
+                        <input
+                          type="checkbox"
+                          checked={useTopk}
+                          onChange={(e) => setUseTopk(e.target.checked)}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="form-grid-2">
+                      <div className="field">
+                        <label>マイクロバッチ</label>
+                        <select value={batchSize} onChange={(e) => setBatchSize(Number(e.target.value))}>
+                          <option value={1}>1</option>
+                          <option value={2}>2</option>
+                          <option value={4}>4</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label>勾配累積ステップ</label>
+                        <select value={gradAccum} onChange={(e) => setGradAccum(Number(e.target.value))}>
+                          <option value={1}>1</option>
+                          <option value={2}>2</option>
+                          <option value={4}>4</option>
+                          <option value={8}>8</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="action-bar">
+                      <span className="field-hint">
+                        実効バッチ: {batchSize * gradAccum} / 出力先: {projectFolder}/{projectName}
+                      </span>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        {running ? (
+                          <button className="btn btn-danger" onClick={handleStop}>
+                            <Square size={14} /> 停止
+                          </button>
+                        ) : (
+                          <button className="btn btn-primary" onClick={handleStart}>
+                            <Play size={14} /> チューニング開始
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                {/* Overfitting alert */}
+                {overfitWarning && (
+                  <div className="alert alert-warn">
+                    <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 1 }} />
+                    <div>{overfitWarning}</div>
+                  </div>
+                )}
+
+                {/* Progress, Gradients & ETA */}
+                <section className="card">
+                  <h2 className="card-title">
+                    <span>学習状況・勾配・予想終了時間</span>
+                    <span className="badge badge-blue">
+                      {latestMetric ? `${progressPct.toFixed(1)}%` : "0.0%"}
                     </span>
-                    <span className="pill">{tokensPerStep.toLocaleString()} tok/step</span>
+                  </h2>
+
+                  <div className="progress-track" style={{ marginBottom: 14 }}>
+                    <div className="progress-fill" style={{ width: `${progressPct}%` }} />
                   </div>
 
-                  <div className="form-group">
-                    <label className="form-label">
-                      <span>SHFT Engine Binary</span>
-                      <code>{env?.shft_found ? "READY" : "CHECK PATH"}</code>
-                    </label>
-                    <div className="input-row">
-                      <input
-                        type="text"
-                        value={cfg.shft_bin}
-                        onChange={(e) => setCfg({ ...cfg, shft_bin: e.target.value })}
-                        disabled={running}
-                      />
-                      <button className="btn btn-icon" onClick={pickBinary} disabled={running} title="Browse binary">
-                        <FolderOpen size={14} />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="form-group">
-                    <label className="form-label">
-                      <span>Base Model Directory (Safetensors)</span>
-                    </label>
-                    <div className="input-row">
-                      <input
-                        type="text"
-                        value={cfg.model_dir}
-                        placeholder="Auto-detect HuggingFace Qwen3.5-4B-Base"
-                        onChange={(e) => setCfg({ ...cfg, model_dir: e.target.value })}
-                        disabled={running}
-                      />
-                      <button
-                        className="btn btn-icon"
-                        onClick={() => pickDirectory("model_dir")}
-                        disabled={running}
-                      >
-                        <FolderOpen size={14} />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid-2">
-                    <div className="form-group">
-                      <label className="form-label"><span>Dataset Dir</span></label>
-                      <div className="input-row">
-                        <input
-                          type="text"
-                          value={cfg.data_dir}
-                          onChange={(e) => setCfg({ ...cfg, data_dir: e.target.value })}
-                          disabled={running}
-                        />
-                        <button
-                          className="btn btn-icon"
-                          onClick={() => pickDirectory("data_dir")}
-                          disabled={running}
-                        >
-                          <FolderOpen size={13} />
-                        </button>
+                  <div className="kpi-grid-4" style={{ marginBottom: 16 }}>
+                    <div className="kpi-box">
+                      <div className="kpi-label">Loss</div>
+                      <div className="kpi-value">{latestMetric ? latestMetric.loss.toFixed(4) : "--"}</div>
+                      <div className="kpi-sub">
+                        {evalBefore ? `開始前 Val: ${evalBefore.val_loss.toFixed(3)}` : "検証待機"}
                       </div>
                     </div>
-                    <div className="form-group">
-                      <label className="form-label"><span>Output Dir</span></label>
-                      <div className="input-row">
-                        <input
-                          type="text"
-                          value={cfg.out_dir}
-                          onChange={(e) => setCfg({ ...cfg, out_dir: e.target.value })}
-                          disabled={running}
-                        />
-                        <button
-                          className="btn btn-icon"
-                          onClick={() => pickDirectory("out_dir")}
-                          disabled={running}
-                        >
-                          <FolderOpen size={13} />
-                        </button>
+                    <div className="kpi-box">
+                      <div className="kpi-label">勾配ノルム</div>
+                      <div className="kpi-value">{latestMetric ? latestMetric.gnorm.toFixed(3) : "--"}</div>
+                      <div className="kpi-sub">{latestMetric?.stage || "--"}</div>
+                    </div>
+                    <div className="kpi-box">
+                      <div className="kpi-label">スループット</div>
+                      <div className="kpi-value">
+                        {latestMetric ? `${latestMetric.tok_per_sec.toFixed(0)}` : "--"}
+                      </div>
+                      <div className="kpi-sub">tok/s</div>
+                    </div>
+                    <div className="kpi-box">
+                      <div className="kpi-label">予想残り時間</div>
+                      <div className="kpi-value">{running ? formatDuration(etaSeconds) : "--"}</div>
+                      <div className="kpi-sub">
+                        {metrics.length} / {totalEstimatedSteps} ステップ
                       </div>
                     </div>
                   </div>
 
-                  <div className="grid-3">
-                    <div className="form-group">
-                      <label className="form-label"><span>Seq Len</span></label>
-                      <select
-                        value={cfg.seq_len}
-                        onChange={(e) => setCfg({ ...cfg, seq_len: Number(e.target.value) })}
-                        disabled={running}
-                      >
-                        <option value={128}>128</option>
-                        <option value={256}>256</option>
-                        <option value={512}>512</option>
-                      </select>
-                    </div>
-                    <div className="form-group">
-                      <label className="form-label"><span>Micro-Batch</span></label>
-                      <select
-                        value={cfg.batch_size}
-                        onChange={(e) => setCfg({ ...cfg, batch_size: Number(e.target.value) })}
-                        disabled={running}
-                      >
-                        <option value={1}>B = 1</option>
-                        <option value={2}>B = 2</option>
-                      </select>
-                    </div>
-                    <div className="form-group">
-                      <label className="form-label"><span>Grad Accum</span></label>
-                      <select
-                        value={cfg.grad_accum}
-                        onChange={(e) => setCfg({ ...cfg, grad_accum: Number(e.target.value) })}
-                        disabled={running}
-                      >
-                        <option value={1}>1</option>
-                        <option value={2}>2</option>
-                        <option value={4}>4</option>
-                        <option value={8}>8</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="grid-3">
-                    <div className="form-group">
-                      <label className="form-label"><span>Epochs</span></label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={20}
-                        value={cfg.epochs}
-                        onChange={(e) => setCfg({ ...cfg, epochs: Math.max(1, Number(e.target.value)) })}
-                        disabled={running}
+                  <div className="form-grid-2">
+                    <div>
+                      <div className="kpi-label" style={{ marginBottom: 6 }}>Loss 推移</div>
+                      <SimpleLineChart
+                        data={metrics.map((m) => ({ x: m.globalStep, y: m.loss }))}
+                        color="#0050c9"
+                        height={155}
                       />
                     </div>
-                    <div className="form-group">
-                      <label className="form-label"><span>Train N</span></label>
-                      <input
-                        type="number"
-                        min={4}
-                        max={10000}
-                        step={4}
-                        value={cfg.train_samples}
-                        onChange={(e) => setCfg({ ...cfg, train_samples: Number(e.target.value) })}
-                        disabled={running}
-                      />
-                    </div>
-                    <div className="form-group">
-                      <label className="form-label"><span>Val N</span></label>
-                      <input
-                        type="number"
-                        min={2}
-                        max={1000}
-                        step={2}
-                        value={cfg.val_samples}
-                        onChange={(e) => setCfg({ ...cfg, val_samples: Number(e.target.value) })}
-                        disabled={running}
+                    <div>
+                      <div className="kpi-label" style={{ marginBottom: 6 }}>勾配ノルム推移</div>
+                      <SimpleLineChart
+                        data={metrics.map((m) => ({ x: m.globalStep, y: m.gnorm }))}
+                        color="#0a0b0d"
+                        height={155}
                       />
                     </div>
                   </div>
+                </section>
 
-                  <div className="form-group">
-                    <label className="form-label">
-                      <span>Learning Rate (Cosine Decay)</span>
-                      <code>{cfg.lr.toExponential(1)}</code>
-                    </label>
-                    <input
-                      type="number"
-                      step="0.00005"
-                      value={cfg.lr}
-                      onChange={(e) => setCfg({ ...cfg, lr: Number(e.target.value) })}
-                      disabled={running}
-                    />
-                  </div>
+                {/* Post-training: Benchmark choice & Export */}
+                {completionStage !== "idle" && (
+                  <section className="card">
+                    <h2 className="card-title">
+                      <span className="card-title-row">
+                        <CheckCircle2 size={16} color="#16a34a" />
+                        <span>完了後のベンチマーク・エクスポート</span>
+                      </span>
+                    </h2>
 
-                  <div className="toggle-row">
-                    <span>SHFT 2-Stage Prefix Freeze + IRM Cache</span>
-                    <input
-                      type="checkbox"
-                      checked={cfg.use_fmr_2stage}
-                      onChange={(e) => setCfg({ ...cfg, use_fmr_2stage: e.target.checked })}
-                      disabled={running}
-                    />
-                  </div>
+                    {completionStage === "ask_bench" && (
+                      <div className="stack" style={{ gap: 12 }}>
+                        <p style={{ margin: 0, color: "#4b5563" }}>
+                          チューニングが完了しました。モデルの能力ベンチマークを実行しますか？
+                        </p>
+                        <div style={{ display: "flex", gap: 10 }}>
+                          <button className="btn btn-primary" onClick={handleRunBenchmark}>
+                            ベンチマークを実行
+                          </button>
+                          <button className="btn" onClick={() => setCompletionStage("export")}>
+                            スキップしてエクスポートへ
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
-                  {cfg.use_fmr_2stage && (
-                    <div className="form-group">
-                      <label className="form-label">
-                        <span>Stage 2 Frozen Prefix Layers</span>
-                        <code>
-                          {cfg.prefix_freeze} / 32 ({Math.round((cfg.prefix_freeze / 32) * 100)}%)
-                        </code>
-                      </label>
-                      <input
-                        type="range"
-                        min={4}
-                        max={28}
-                        step={4}
-                        value={cfg.prefix_freeze}
-                        onChange={(e) => {
-                          setActivePreset("custom");
-                          setCfg({ ...cfg, prefix_freeze: Number(e.target.value) });
-                        }}
-                        disabled={running}
-                      />
-                    </div>
-                  )}
+                    {completionStage === "running_bench" && (
+                      <div className="alert">能力ベンチマークを実行中です…</div>
+                    )}
 
-                  <div className="toggle-row">
-                    <span>Fixed-Cap Parallel Bitonic Top-k LoRA</span>
-                    <input
-                      type="checkbox"
-                      checked={cfg.use_topk}
-                      onChange={(e) => setCfg({ ...cfg, use_topk: e.target.checked })}
-                      disabled={running}
-                    />
-                  </div>
+                    {completionStage === "bench_done" && (
+                      <div className="stack" style={{ gap: 12 }}>
+                        {benchError ? (
+                          <div className="alert alert-err">{benchError}</div>
+                        ) : (
+                          benchResults && (
+                            <div className="kpi-grid-2">
+                              {Object.entries(benchResults).map(([key, r]) => (
+                                <div key={key} className="kpi-box">
+                                  <div className="kpi-label">{r.label}</div>
+                                  <div className="kpi-value">PPL {r.hf_val_ppl.toFixed(2)}</div>
+                                  <div className="kpi-sub">
+                                    知識正答率: {r.mc_correct}/{r.mc_total} ({r.mc_acc_pct.toFixed(1)}%) / 正常停止:{" "}
+                                    {r.clean_stop_count}/{r.total_prompts}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )
+                        )}
+                        <div>
+                          <button className="btn btn-primary" onClick={() => setCompletionStage("export")}>
+                            エクスポート形式を選択する
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
-                  {cfg.use_topk && (
-                    <div className="form-group">
-                      <label className="form-label">
-                        <span>Top-k Token Capacity / Seq</span>
-                        <code>
-                          {cfg.topk_capacity} / {cfg.seq_len} (
-                          {Math.round((cfg.topk_capacity / Math.max(1, cfg.seq_len)) * 100)}%)
-                        </code>
-                      </label>
-                      <input
-                        type="range"
-                        min={64}
-                        max={cfg.seq_len}
-                        step={64}
-                        value={Math.min(cfg.topk_capacity, cfg.seq_len)}
-                        onChange={(e) => setCfg({ ...cfg, topk_capacity: Number(e.target.value) })}
-                        disabled={running}
-                      />
-                    </div>
-                  )}
+                    {(completionStage === "export" || completionStage === "exported") && (
+                      <div className="stack" style={{ gap: 14 }}>
+                        <div className="quant-grid">
+                          {EXPORT_FORMATS.map((f, i) => (
+                            <button
+                              key={`${f.id}-${f.quant}`}
+                              className={`quant-card ${selectedExport === i ? "selected" : ""}`}
+                              onClick={() => setSelectedExport(i)}
+                            >
+                              <div className="quant-name">{f.name}</div>
+                              <div className="quant-desc">{f.desc}</div>
+                            </button>
+                          ))}
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                          <span className="field-hint">
+                            選択中: {EXPORT_FORMATS[selectedExport].name}
+                          </span>
+                          <button className="btn btn-dark" onClick={handleExport}>
+                            <Download size={14} /> エクスポートを実行
+                          </button>
+                        </div>
+                        {exportResult && (
+                          <div className="alert alert-ok">
+                            <CheckCircle2 size={16} style={{ flexShrink: 0 }} />
+                            <div>
+                              {exportResult.message}（{exportResult.output_path}）
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </section>
+                )}
 
-                  <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
-                    <button
-                      className="btn btn-primary"
-                      style={{ flex: 1, padding: "10px 16px" }}
-                      onClick={handleStartTraining}
-                      disabled={running}
-                    >
-                      <Play size={14} fill="currentColor" /> Start Fine-Tuning
-                    </button>
-                    {running && (
-                      <button className="btn btn-danger" onClick={handleStop}>
-                        <Square size={14} fill="currentColor" />
-                      </button>
+                {/* Execution Log */}
+                <section className="card">
+                  <h2 className="card-title">実行ログ</h2>
+                  <div className="log-box" ref={logBoxRef}>
+                    {logs.length === 0 ? (
+                      <div className="log-info">ログ待機中…</div>
+                    ) : (
+                      logs.map((l) => (
+                        <div key={l.id} className={`log-line log-${l.level}`}>
+                          {l.text}
+                        </div>
+                      ))
                     )}
                   </div>
-                </div>
-
-                {/* Right Live Telemetry Column */}
-                <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                  {/* 4 KPI Cards */}
-                  <div className="kpi-grid">
-                    <div className="kpi-card">
-                      <span className="kpi-label">Throughput</span>
-                      <span className="kpi-value" style={{ color: "#34d399" }}>
-                        {latestMetric ? `${latestMetric.tok_per_sec.toFixed(0)}` : "—"}
-                      </span>
-                      <span className="kpi-sub">
-                        {latestMetric
-                          ? `tok/s · ${(latestMetric.tok_per_sec / BASELINE_TPS).toFixed(1)}× vs v2.0`
-                          : `peak: ${peakTps > 0 ? peakTps.toFixed(0) : "—"} tok/s`}
-                      </span>
-                    </div>
-
-                    <div className="kpi-card">
-                      <span className="kpi-label">Train Loss</span>
-                      <span className="kpi-value" style={{ color: "#22d3ee" }}>
-                        {latestMetric ? latestMetric.loss.toFixed(4) : "—"}
-                      </span>
-                      <span className="kpi-sub">
-                        {latestMetric ? `gnorm ${latestMetric.gnorm.toFixed(3)} · ${latestMetric.stage.replace("_", " ")}` : "Waiting to start"}
-                      </span>
-                    </div>
-
-                    <div className="kpi-card">
-                      <span className="kpi-label">Validation PPL</span>
-                      <span className="kpi-value" style={{ color: "#fbbf24" }}>
-                        {latestEpoch
-                          ? latestEpoch.val_ppl.toFixed(2)
-                          : evalBefore
-                            ? evalBefore.val_ppl.toFixed(2)
-                            : "—"}
-                      </span>
-                      <span className="kpi-sub">
-                        {evalBefore && latestEpoch
-                          ? `Before ${evalBefore.val_ppl.toFixed(2)} → ${latestEpoch.val_ppl.toFixed(2)}`
-                          : evalBefore
-                            ? `Baseline PPL: ${evalBefore.val_ppl.toFixed(2)}`
-                            : "Held-out eval"}
-                      </span>
-                    </div>
-
-                    <div className="kpi-card">
-                      <span className="kpi-label">GPU Memory</span>
-                      <span className="kpi-value">
-                        {latestMetric ? `${(latestMetric.vram_mib / 1024).toFixed(1)}G` : "—"}
-                      </span>
-                      <span className="kpi-sub">
-                        {gpu ? `of ${gpu.vram_gib} GiB ${gpu.is_uma ? "UMA" : "VRAM"}` : "AMD UMA"}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Progress + Charts */}
-                  <div className="card">
-                    <div className="card-title">
-                      <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <Activity size={13} color="#06b6d4" /> Live Training Telemetry
-                      </span>
-                      <span className="pill emerald">
-                        {latestMetric
-                          ? `Epoch ${latestMetric.epoch}/${cfg.epochs} · Step ${latestMetric.step}/${latestMetric.total_steps}`
-                          : `${stepsPerEpoch} steps/epoch · ${totalSteps} total`}
-                      </span>
-                    </div>
-
-                    <div className="progress-track">
-                      <div className="progress-fill" style={{ width: `${progressPct}%` }} />
-                    </div>
-
-                    <div className="charts-row">
-                      <MetricChart
-                        title="Training Loss"
-                        data={metrics}
-                        valueKey="loss"
-                        color="#06b6d4"
-                      />
-                      <MetricChart
-                        title="Throughput (tok/s)"
-                        data={metrics}
-                        valueKey="tok_per_sec"
-                        color="#10b981"
-                        unit=" tok/s"
-                        referenceLine={{ value: 1382, label: "20× target", color: "#f59e0b" }}
-                      />
-                    </div>
-                  </div>
-
-                  {/* 32-Layer Hybrid Architecture FMR Map */}
-                  <div className="card">
-                    <div className="card-title">
-                      <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <Layers size={13} color="#10b981" /> 32-Layer Qwen3.5 Hybrid Freeze Map (24 ΔNet + 8 GQA)
-                      </span>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <span className="pill">Frozen (IRM Skip)</span>
-                        <span className="pill amber">Partial r=4</span>
-                        <span className="pill emerald">Active r=16</span>
-                      </div>
-                    </div>
-                    <LayerHeatmap
-                      layers={fmrLayers}
-                      previewPrefixFreeze={cfg.prefix_freeze}
-                      useFmr={cfg.use_fmr_2stage}
-                      isLiveLocked={fmrLayers.length > 0}
-                    />
-                  </div>
-
-                  {/* Live Console */}
-                  <div className="card">
-                    <div className="card-title">
-                      <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <Terminal size={13} /> Engine Output Stream
-                      </span>
-                      <button
-                        className="btn"
-                        style={{ padding: "3px 8px", fontSize: 11 }}
-                        onClick={() => setLogs([])}
-                      >
-                        <Trash2 size={11} /> Clear
-                      </button>
-                    </div>
-                    <div className="console-box">
-                      {logs.length === 0 ? (
-                        <div className="log-line" style={{ color: "#475569" }}>
-                          Ready. Configure parameters on the left and click "Start Fine-Tuning" to launch SHFT on your Vulkan GPU.
-                        </div>
-                      ) : (
-                        logs.map((l) => (
-                          <div key={l.id} className={`log-line ${l.level}`}>
-                            {l.text}
-                          </div>
-                        ))
-                      )}
-                      <div ref={consoleEndRef} />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </>
-          )}
-
-          {/* ==================== TAB 2: PROFILER ==================== */}
-          {tab === "profiler" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-              <div className="card">
-                <div className="card-title">
-                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <Cpu size={14} color="#06b6d4" /> Vulkan Hardware Capabilities
-                  </span>
-                  <button className="btn" onClick={() => refreshGpu(cfg.shft_bin)}>
-                    <RefreshCw size={12} /> Refresh Probe
-                  </button>
-                </div>
-                {gpu ? (
-                  <div className="grid-3">
-                    <div className="kpi-card">
-                      <span className="kpi-label">Device</span>
-                      <span style={{ fontWeight: 600, fontSize: 13 }}>{gpu.gpu_name}</span>
-                      <span className="kpi-sub">Vulkan API {gpu.api_version}</span>
-                    </div>
-                    <div className="kpi-card">
-                      <span className="kpi-label">Memory Architecture</span>
-                      <span style={{ fontWeight: 600, fontSize: 13 }}>
-                        {gpu.vram_gib} GiB {gpu.is_uma ? "Unified (UMA)" : "Dedicated"}
-                      </span>
-                      <span className="kpi-sub">{gpu.queues}</span>
-                    </div>
-                    <div className="kpi-card">
-                      <span className="kpi-label">Matrix & Subgroup ISA</span>
-                      <span style={{ fontWeight: 600, fontSize: 13 }}>{gpu.coop_matrix}</span>
-                      <span className="kpi-sub">{gpu.subgroup_size}</span>
-                    </div>
-                  </div>
-                ) : (
-                  <div style={{ color: "var(--text-muted)" }}>No GPU detected yet. Verify `shft` binary path.</div>
-                )}
+                </section>
               </div>
 
-              <div className="card">
-                <div className="card-title">
-                  <span>GPU Timestamp2 Kernel Breakdown (`qwen35-profile`)</span>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <select
-                      style={{ width: 92 }}
-                      value={profSeq}
-                      onChange={(e) => setProfSeq(Number(e.target.value))}
-                      disabled={running}
-                    >
-                      <option value={256}>S = 256</option>
-                      <option value={512}>S = 512</option>
-                    </select>
-                    <select
-                      style={{ width: 88 }}
-                      value={profBatch}
-                      onChange={(e) => setProfBatch(Number(e.target.value))}
-                      disabled={running}
-                    >
-                      <option value={1}>B = 1</option>
-                      <option value={2}>B = 2</option>
-                    </select>
-                    <button className="btn btn-primary" onClick={handleRunProfile} disabled={running}>
-                      <Gauge size={14} /> Run Kernel Profiler
-                    </button>
-                  </div>
-                </div>
-
-                {profile ? (
-                  <>
-                    <div className="kpi-grid">
-                      <div className="kpi-card">
-                        <span className="kpi-label">MLP WMMA Compute</span>
-                        <span className="kpi-value" style={{ color: "#22d3ee" }}>
-                          {profile.mlp_tflops.toFixed(1)} TFLOPS
-                        </span>
-                        <span className="kpi-sub">{profile.mlp_gemm_ms.toFixed(2)} ms / 3× GEMM</span>
-                      </div>
-                      <div className="kpi-card">
-                        <span className="kpi-label">Est. Stage 1 (32L)</span>
-                        <span className="kpi-value">{profile.est_s1_tps.toFixed(0)} tok/s</span>
-                        <span className="kpi-sub">{profile.est_s1_ms.toFixed(0)} ms / micro-step</span>
-                      </div>
-                      <div className="kpi-card">
-                        <span className="kpi-label">Est. Stage 2 (16L)</span>
-                        <span className="kpi-value" style={{ color: "#34d399" }}>
-                          {profile.est_s2_tps.toFixed(0)} tok/s
-                        </span>
-                        <span className="kpi-sub">{profile.est_s2_ms.toFixed(0)} ms / micro-step</span>
-                      </div>
-                      <div className="kpi-card">
-                        <span className="kpi-label">Device VRAM</span>
-                        <span className="kpi-value">{profile.vram_gib.toFixed(2)} GiB</span>
-                        <span className="kpi-sub">Zero-Recompute Activations</span>
-                      </div>
-                    </div>
-
-                    <div style={{ display: "flex", flexDirection: "column", gap: 9, marginTop: 6 }}>
-                      {[
-                        { label: "MLP 3× GEMM Fwd (WMMA)", val: profile.mlp_gemm_ms, max: 40, color: "#06b6d4" },
-                        { label: "DeltaNet Recur Fwd", val: profile.delta_fwd_ms, max: 40, color: "#10b981" },
-                        { label: "DeltaNet Recur Bwd (Wave32)", val: profile.delta_bwd_ms, max: 40, color: "#34d399" },
-                        { label: "Zero-Spill GQA Fwd", val: profile.gqa_fwd_ms, max: 40, color: "#818cf8" },
-                        { label: "Zero-Spill GQA Bwd", val: profile.gqa_bwd_ms, max: 40, color: "#a78bfa" },
-                        { label: "4× LoRA Bwd (Split-T)", val: profile.lora_bwd_ms, max: 40, color: "#f59e0b" },
-                        { label: "248K LM Head + FP16 CE", val: profile.lm_head_ms, max: 180, color: "#fb7185" },
-                      ].map((row) => (
-                        <div className="bar-row" key={row.label}>
-                          <span style={{ color: "var(--text-secondary)" }}>{row.label}</span>
-                          <div className="bar-track">
-                            <div
-                              className="bar-fill"
-                              style={{
-                                width: `${Math.min(100, (row.val / row.max) * 100)}%`,
-                                background: row.color,
-                              }}
-                            />
-                          </div>
-                          <span className="bar-val">{row.val.toFixed(2)} ms</span>
-                        </div>
-                      ))}
-                    </div>
-                  </>
-                ) : (
-                  <div style={{ color: "var(--text-muted)", padding: "12px 0" }}>
-                    Click "Run Kernel Profiler" to measure real Vulkan GPU timestamp2 timings for every Qwen3.5 kernel.
-                  </div>
-                )}
-
-                <div className="console-box" style={{ height: 180 }}>
-                  {logs.map((l) => (
-                    <div key={l.id} className={`log-line ${l.level}`}>
-                      {l.text}
-                    </div>
-                  ))}
-                  <div ref={consoleEndRef} />
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* ==================== TAB 3: HISTORY & ADAPTERS ==================== */}
-          {tab === "history" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-              <div className="card">
-                <div className="card-title">
-                  <span>Exported LoRA Checkpoints ({exportsList.length} found)</span>
-                  <button className="btn" onClick={refreshExports}>
-                    <RefreshCw size={12} /> Rescan
-                  </button>
-                </div>
-
-                {exportsList.length === 0 ? (
-                  <div style={{ color: "var(--text-muted)" }}>
-                    No LoRA exports found yet. Run a training job from the Fine-Tune Studio tab.
-                  </div>
-                ) : (
-                  <div className="export-grid">
-                    {exportsList.map((item) => (
-                      <div
-                        key={item.dir}
-                        className={`export-card ${selectedExport?.dir === item.dir ? "selected" : ""}`}
-                        onClick={() => handleSelectExport(item)}
-                      >
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                          <strong style={{ fontFamily: "var(--font-mono)", fontSize: 13 }}>{item.name}</strong>
-                          <span className="pill emerald">{item.weights_mb.toFixed(1)} MiB</span>
-                        </div>
-                        <div className="gpu-pills">
-                          <span className="pill cyan">Active: {item.active_layers}L</span>
-                          <span className="pill">Frozen: {item.frozen_layers}L</span>
-                          <span className="pill">r_max={item.lora_r_max}</span>
-                          <span className="pill">α={item.lora_alpha}</span>
-                        </div>
-                        <span style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-                          {item.has_log ? "Click to inspect train_log.csv curves" : "No CSV log"}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {selectedExport && historyMetrics.length > 0 && (
-                <div className="card">
-                  <div className="card-title">
-                    <span>Run Telemetry — {selectedExport.name}</span>
-                    <span className="pill emerald">
-                      Peak {Math.max(...historyMetrics.map((m) => m.tok_per_sec)).toFixed(1)} tok/s
+              {/* Right Column: Device Recognition Card + Mini Monitor */}
+              <div className="stack">
+                <section className="card card-muted">
+                  <h2 className="card-title">
+                    <span className="card-title-row">
+                      <Cpu size={15} />
+                      <span>デバイス認識</span>
                     </span>
-                  </div>
-                  <div className="charts-row">
-                    <MetricChart
-                      title="Historical Train Loss"
-                      data={historyMetrics}
-                      valueKey="loss"
-                      color="#06b6d4"
-                    />
-                    <MetricChart
-                      title="Historical Throughput (tok/s)"
-                      data={historyMetrics}
-                      valueKey="tok_per_sec"
-                      color="#10b981"
-                      unit=" tok/s"
-                      referenceLine={{ value: 1382, label: "20× target", color: "#f59e0b" }}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
+                    <button
+                      className="btn"
+                      style={{ height: 28, padding: "0 9px", fontSize: 11 }}
+                      onClick={handleRefreshGpu}
+                      disabled={probing}
+                    >
+                      <RefreshCw size={12} /> 更新
+                    </button>
+                  </h2>
+                  {gpu ? (
+                    <div className="kv-list">
+                      <div className="kv-row">
+                        <span className="kv-k">GPU</span>
+                        <span className="kv-v" style={{ maxWidth: 190 }}>
+                          {gpu.gpu_name}
+                        </span>
+                      </div>
+                      <div className="kv-row">
+                        <span className="kv-k">Vulkan API</span>
+                        <span className="kv-v">{gpu.api_version}</span>
+                      </div>
+                      <div className="kv-row">
+                        <span className="kv-k">メモリ構成</span>
+                        <span className="kv-v">{gpu.is_uma ? "UMA (統合)" : "Dedicated"}</span>
+                      </div>
+                      <div className="kv-row">
+                        <span className="kv-k">VRAM ヒープ</span>
+                        <span className="kv-v">{gpu.vram_gib} GiB</span>
+                      </div>
+                      <div className="kv-row">
+                        <span className="kv-k">WMMA</span>
+                        <span className="kv-v">{gpu.coop_matrix.includes("SUPPORTED") ? "対応" : "非対応"}</span>
+                      </div>
+                      <div className="kv-row">
+                        <span className="kv-k">エンジン</span>
+                        <span className="kv-v">{env?.shft_found ? "接続済み" : "未検出"}</span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="field-hint">{probing ? "検出中…" : "GPU 未検出"}</div>
+                  )}
+                </section>
 
-          {/* ==================== TAB 4: VERIFY ==================== */}
-          {tab === "verify" && (
-            <div className="card">
-              <div className="card-title">
-                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <CheckCircle2 size={14} color="#10b981" /> Vulkan Validation & Numerical Sanity Check
-                </span>
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                    <input
-                      type="checkbox"
-                      checked={verifyValidate}
-                      onChange={(e) => setVerifyValidate(e.target.checked)}
-                      disabled={running}
+                {/* Mini Monitor: GPU Load & Temp */}
+                <section className="card">
+                  <h2 className="card-title">
+                    <span className="card-title-row">
+                      <Thermometer size={15} />
+                      <span>簡易モニター</span>
+                    </span>
+                    <button
+                      className="btn"
+                      style={{ height: 28, padding: "0 9px", fontSize: 11 }}
+                      onClick={() => setTab("monitor")}
+                    >
+                      詳細
+                    </button>
+                  </h2>
+                  <div className="kpi-grid-2">
+                    <div className="kpi-box">
+                      <div className="kpi-label">GPU 使用率</div>
+                      <div className="kpi-value">
+                        {telemetry ? `${telemetry.gpu_load_pct.toFixed(0)}%` : "--"}
+                      </div>
+                    </div>
+                    <div className="kpi-box">
+                      <div className="kpi-label">温度</div>
+                      <div className="kpi-value">
+                        {telemetry?.gpu_temp_c != null ? `${telemetry.gpu_temp_c.toFixed(0)}°C` : "N/A"}
+                      </div>
+                    </div>
+                  </div>
+                  <div style={{ marginTop: 12 }}>
+                    <SimpleLineChart
+                      data={telHistory.map((p) => ({ x: p.idx, y: p.gpu_load_pct }))}
+                      minY={0}
+                      maxY={100}
+                      unit="%"
+                      color="#0050c9"
+                      height={110}
                     />
-                    Enable Vulkan Validation Layers (`--validate`)
-                  </label>
-                  <button className="btn btn-primary" onClick={handleRunVerify} disabled={running}>
-                    <ShieldCheck size={14} /> Run Engine Verify
-                  </button>
+                  </div>
+                </section>
+              </div>
+            </div>
+          </>
+        ) : (
+          /* Monitor Tab */
+          <>
+            <header className="page-header">
+              <div>
+                <h1 className="page-title">モニター</h1>
+                <p className="page-subtitle">GPU / CPU 負荷・温度・メモリ使用量のリアルタイム監視</p>
+              </div>
+              <span className="badge badge-ok">2.5秒間隔で更新</span>
+            </header>
+
+            <div className="stack">
+              <div className="kpi-grid-4">
+                <div className="kpi-box">
+                  <div className="kpi-label">GPU 使用率</div>
+                  <div className="kpi-value">
+                    {telemetry ? `${telemetry.gpu_load_pct.toFixed(1)}%` : "--"}
+                  </div>
+                  <div className="kpi-sub">{gpu?.gpu_name || "GPU"}</div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">CPU 使用率</div>
+                  <div className="kpi-value">
+                    {telemetry ? `${telemetry.cpu_load_pct.toFixed(1)}%` : "--"}
+                  </div>
+                  <div className="kpi-sub">Total</div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">温度</div>
+                  <div className="kpi-value">
+                    {telemetry?.gpu_temp_c != null ? `${telemetry.gpu_temp_c.toFixed(1)}°C` : "N/A"}
+                  </div>
+                  <div className="kpi-sub">センサー取得値</div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">VRAM 使用量</div>
+                  <div className="kpi-value">
+                    {telemetry ? `${telemetry.vram_used_gib.toFixed(2)} GiB` : "--"}
+                  </div>
+                  <div className="kpi-sub">
+                    Shared: {telemetry ? `${telemetry.vram_shared_gib.toFixed(2)} GiB` : "--"}
+                  </div>
                 </div>
               </div>
 
-              <p style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>
-                Executes an end-to-end 3-step LoRA forward + backward + AdamW pass through the Vulkan 1.3 compute
-                pipeline and checks for zero Vulkan Validation Layer errors. Dumps tensors to{" "}
-                <code style={{ fontFamily: "var(--font-mono)", color: "#34d399" }}>verify_dump/</code> for optional
-                PyTorch parity checks via{" "}
-                <code style={{ fontFamily: "var(--font-mono)" }}>python scripts/verify_pytorch.py e2e verify_dump</code>.
-              </p>
+              <div className="form-grid-2">
+                <section className="card">
+                  <h2 className="card-title">GPU / CPU 負荷推移 (%)</h2>
+                  <SimpleLineChart
+                    data={telHistory.map((p) => ({ x: p.idx, y: p.gpu_load_pct }))}
+                    secondary={telHistory.map((p) => ({ x: p.idx, y: p.cpu_load_pct }))}
+                    color="#0050c9"
+                    secondaryColor="#0a0b0d"
+                    label="GPU %"
+                    secondaryLabel="CPU %"
+                    minY={0}
+                    maxY={100}
+                    unit="%"
+                    height={200}
+                  />
+                </section>
 
-              <div className="console-box" style={{ height: 360 }}>
-                {logs.map((l) => (
-                  <div key={l.id} className={`log-line ${l.level}`}>
-                    {l.text}
-                  </div>
-                ))}
-                <div ref={consoleEndRef} />
+                <section className="card">
+                  <h2 className="card-title">温度推移 (°C)</h2>
+                  <SimpleLineChart
+                    data={telHistory
+                      .filter((p) => p.gpu_temp_c != null)
+                      .map((p) => ({ x: p.idx, y: p.gpu_temp_c as number }))}
+                    color="#0050c9"
+                    label="温度 (°C)"
+                    minY={20}
+                    maxY={100}
+                    unit="°C"
+                    height={200}
+                  />
+                </section>
               </div>
+
+              <section className="card">
+                <h2 className="card-title">VRAM / RAM 使用量推移 (GiB)</h2>
+                <SimpleLineChart
+                  data={telHistory.map((p) => ({ x: p.idx, y: p.vram_used_gib }))}
+                  secondary={telHistory.map((p) => ({ x: p.idx, y: p.ram_used_gib }))}
+                  color="#0050c9"
+                  secondaryColor="#0a0b0d"
+                  label="VRAM (GiB)"
+                  secondaryLabel={`RAM (GiB / ${telemetry ? telemetry.ram_total_gib.toFixed(1) : "--"})`}
+                  minY={0}
+                  unit="G"
+                  height={210}
+                />
+              </section>
             </div>
-          )}
-        </div>
+          </>
+        )}
       </main>
     </div>
   );

@@ -107,33 +107,55 @@ void main() {
             }
         }
     } else if (pc.stage == 1u) {
-        uint t = gl_WorkGroupID.y;
-        if (t >= pc.T) return;
-        uint tok = (pc.idx_ptr != 0ul) ? U32Buf(pc.idx_ptr).v[t] : t;
+        // Tiled Stage 1: when gl_NumWorkGroups.y < pc.T (e.g. dispatch ceil(T/8)), each WG processes up to 8 tokens,
+        // loading A[0..R-1, k] ONCE into registers -> 8x fewer A reads & 8x fewer WG launches!
         uint R = pc.rank;
-
-        if (R <= 32u) {
-            if (tid < R) sh_dh[tid] = FloatBuf(pc.dh_ptr).v[t * R + tid];
-            barrier();
-        }
         uint k = gl_GlobalInvocationID.x;
-        if (k >= pc.in_dim) return;
-
+        bool valid_k = (k < pc.in_dim);
         FloatBuf A  = FloatBuf(pc.a_ptr);
         FloatBuf dX = FloatBuf(pc.dx_ptr);
-        float acc = 0.0;
-        if (R <= 32u) {
-            for (uint r = 0u; r < R; ++r) {
-                acc = fma(sh_dh[r], A.v[r * pc.in_dim + k], acc);
+        FloatBuf dH = FloatBuf(pc.dh_ptr);
+        bool sparse = (pc.idx_ptr != 0ul);
+        U32Buf Idx  = U32Buf(pc.idx_ptr);
+
+        if (gl_NumWorkGroups.y < pc.T && R <= 16u) {
+            uint t_base = gl_WorkGroupID.y * 8u;
+            if (t_base >= pc.T) return;
+            uint t_cnt = min(8u, pc.T - t_base);
+            if (tid < t_cnt) sh_tok[tid] = sparse ? Idx.v[t_base + tid] : (t_base + tid);
+            for (uint idx = tid; idx < t_cnt * R; idx += 256u) {
+                uint lt = idx / R;
+                uint lr = idx - lt * R;
+                sh_H[lt][lr] = dH.v[(t_base + lt) * R + lr];
+            }
+            barrier();
+
+            if (!valid_k) return;
+            float a_reg[16];
+            for (uint r = 0u; r < R; ++r) a_reg[r] = A.v[r * pc.in_dim + k];
+            for (uint lt = 0u; lt < t_cnt; ++lt) {
+                float acc = 0.0;
+                for (uint r = 0u; r < R; ++r) acc = fma(sh_H[lt][r], a_reg[r], acc);
+                dX.v[sh_tok[lt] * pc.in_dim + k] += acc;
             }
         } else {
-            FloatBuf dH = FloatBuf(pc.dh_ptr);
-            uint dh_base = t * R;
-            for (uint r = 0u; r < R; ++r) {
-                acc = fma(dH.v[dh_base + r], A.v[r * pc.in_dim + k], acc);
+            uint t = gl_WorkGroupID.y;
+            if (t >= pc.T) return;
+            uint tok = sparse ? Idx.v[t] : t;
+            if (R <= 32u) {
+                if (tid < R) sh_dh[tid] = dH.v[t * R + tid];
+                barrier();
             }
+            if (!valid_k) return;
+            float acc = 0.0;
+            if (R <= 32u) {
+                for (uint r = 0u; r < R; ++r) acc = fma(sh_dh[r], A.v[r * pc.in_dim + k], acc);
+            } else {
+                uint dh_base = t * R;
+                for (uint r = 0u; r < R; ++r) acc = fma(dH.v[dh_base + r], A.v[r * pc.in_dim + k], acc);
+            }
+            dX.v[tok * pc.in_dim + k] += acc;
         }
-        dX.v[tok * pc.in_dim + k] += acc;
     } else if (pc.stage == 2u) {
         if (COMPUTE_WEIGHT_GRAD == 0u) return;
         uint o = gl_GlobalInvocationID.x;
