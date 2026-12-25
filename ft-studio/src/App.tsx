@@ -80,12 +80,14 @@ export default function App() {
 
   // Training state
   const [running, setRunning] = useState(false);
+  const [preparing, setPreparing] = useState(false);
   const [metrics, setMetrics] = useState<MetricPoint[]>([]);
   const [epochsDone, setEpochsDone] = useState<EpochSummary[]>([]);
   const [evalBefore, setEvalBefore] = useState<{ val_loss: number; val_ppl: number } | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const logIdRef = useRef(0);
   const logBoxRef = useRef<HTMLDivElement>(null);
+  const exportedRef = useRef(false);
 
   // Post-training flow
   const [completionStage, setCompletionStage] = useState<CompletionStage>("idle");
@@ -174,8 +176,13 @@ export default function App() {
         })
       );
       unlisteners.push(
-        await listen<EpochSummary>("shft-epoch-summary", (ev) => {
+        await listen<EpochSummary>("shft-epoch", (ev) => {
           setEpochsDone((prev) => [...prev, ev.payload]);
+        })
+      );
+      unlisteners.push(
+        await listen<boolean>("shft-exported", () => {
+          exportedRef.current = true;
         })
       );
       unlisteners.push(
@@ -186,10 +193,16 @@ export default function App() {
       unlisteners.push(
         await listen<{ running: boolean; mode: string; exit_code: number | null }>("shft-status", (ev) => {
           setRunning(ev.payload.running);
+          if (ev.payload.running) {
+            setPreparing(false);
+          }
           if (!ev.payload.running && ev.payload.mode === "train") {
-            if (ev.payload.exit_code === 0) {
+            setPreparing(false);
+            if (ev.payload.exit_code === 0 && exportedRef.current) {
               setCompletionStage("ask_bench");
               pushLog("success", "チューニングが完了しました。");
+            } else if (ev.payload.exit_code === 0) {
+              pushLog("warn", "学習ステップが実行されずに終了しました（データ件数・コンテキスト設定を確認してください）。");
             } else {
               pushLog("warn", `プロセス終了 (code=${ev.payload.exit_code ?? -1})`);
             }
@@ -208,25 +221,34 @@ export default function App() {
     }
   }, [logs]);
 
-  // Derived stats: ETA & Overfitting detection
+  // Derived stats: Exact Progress, ETA & Overfitting detection
   const latestMetric = metrics.length > 0 ? metrics[metrics.length - 1] : null;
-  const totalEstimatedSteps = useMemo(() => {
-    const perEpoch = Math.max(1, Math.floor(trainSamples / Math.max(1, batchSize * gradAccum)));
-    return perEpoch * Math.max(1, epochs);
-  }, [trainSamples, batchSize, gradAccum, epochs]);
+  const stepsPerEpochActual = latestMetric?.total_steps
+    ? latestMetric.total_steps
+    : Math.max(1, Math.floor(trainSamples / Math.max(1, batchSize * gradAccum)));
+  const totalEstimatedSteps = stepsPerEpochActual * Math.max(1, epochs);
+
+  const completedSteps = useMemo(() => {
+    if (!latestMetric) return 0;
+    return Math.min(
+      totalEstimatedSteps,
+      Math.max(0, (latestMetric.epoch - 1) * stepsPerEpochActual + latestMetric.step)
+    );
+  }, [latestMetric, stepsPerEpochActual, totalEstimatedSteps]);
 
   const progressPct = useMemo(() => {
+    if (completionStage !== "idle") return 100;
     if (!latestMetric) return 0;
-    return Math.min(100, (metrics.length / Math.max(1, totalEstimatedSteps)) * 100);
-  }, [latestMetric, metrics.length, totalEstimatedSteps]);
+    return Math.min(100, (completedSteps / Math.max(1, totalEstimatedSteps)) * 100);
+  }, [completionStage, latestMetric, completedSteps, totalEstimatedSteps]);
 
   const etaSeconds = useMemo(() => {
     if (!running || metrics.length === 0) return 0;
     const recent = metrics.slice(-8);
     const avgSec = recent.reduce((a, b) => a + b.step_sec, 0) / recent.length;
-    const rem = Math.max(0, totalEstimatedSteps - metrics.length);
+    const rem = Math.max(0, totalEstimatedSteps - completedSteps);
     return rem * avgSec;
-  }, [running, metrics, totalEstimatedSteps]);
+  }, [running, metrics, totalEstimatedSteps, completedSteps]);
 
   const overfitWarning = useMemo<string | null>(() => {
     if (epochsDone.length >= 2) {
@@ -295,13 +317,24 @@ export default function App() {
     if (typeof sel === "string") setProjectFolder(sel);
   };
 
+  const pickModelDir = async () => {
+    const sel = await open({
+      title: "モデルフォルダ (Safetensors) を選択",
+      multiple: false,
+      directory: true,
+    });
+    if (typeof sel === "string") setModelPath(sel);
+  };
+
   const handleStart = async () => {
     if (!env?.shft_bin) {
       pushLog("err", "shft バイナリが見つかりません。build を実行してください。");
       return;
     }
-    const clampedCtx = Math.max(512, Math.min(262144, Number(contextLen) || 2048));
+    const clampedCtx = Math.max(512, Math.min(262144, Number(contextLen) || 512));
     setContextLen(clampedCtx);
+    setPreparing(true);
+    exportedRef.current = false;
 
     try {
       const fullOut = await invoke<string>("prepare_project_dir", {
@@ -341,8 +374,11 @@ export default function App() {
         },
       });
       setRunning(true);
+      setPreparing(false);
       pushLog("info", `チューニングを開始しました: ${fullOut}`);
     } catch (err) {
+      setPreparing(false);
+      setRunning(false);
       pushLog("err", `開始エラー: ${String(err)}`);
     }
   };
@@ -462,17 +498,20 @@ export default function App() {
                     </div>
 
                     <div className="field">
-                      <label>モデルパス (.gguf)</label>
+                      <label>モデルパス (.gguf / Safetensorsフォルダ)</label>
                       <div className="input-row">
                         <input
                           type="text"
                           className="mono-input"
                           value={modelPath}
                           onChange={(e) => setModelPath(e.target.value)}
-                          placeholder="C:/models/model.gguf"
+                          placeholder="C:/models/model.gguf または Safetensorsフォルダ"
                         />
                         <button className="btn" onClick={pickModel}>
-                          <FolderOpen size={14} /> 選択
+                          <FolderOpen size={14} /> .gguf
+                        </button>
+                        <button className="btn" onClick={pickModelDir}>
+                          <FolderOpen size={14} /> フォルダ
                         </button>
                       </div>
                     </div>
@@ -629,8 +668,8 @@ export default function App() {
                             <Square size={14} /> 停止
                           </button>
                         ) : (
-                          <button className="btn btn-primary" onClick={handleStart}>
-                            <Play size={14} /> チューニング開始
+                          <button className="btn btn-primary" onClick={handleStart} disabled={preparing}>
+                            <Play size={14} /> {preparing ? "準備中…" : "チューニング開始"}
                           </button>
                         )}
                       </div>
@@ -683,7 +722,7 @@ export default function App() {
                       <div className="kpi-label">予想残り時間</div>
                       <div className="kpi-value">{running ? formatDuration(etaSeconds) : "--"}</div>
                       <div className="kpi-sub">
-                        {metrics.length} / {totalEstimatedSteps} ステップ
+                        {completedSteps} / {totalEstimatedSteps} ステップ
                       </div>
                     </div>
                   </div>

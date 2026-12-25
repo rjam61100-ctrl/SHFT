@@ -90,12 +90,20 @@ def score_mc(model, tok):
 
 
 def eval_val_ppl_hf(model, data_dir, max_samples=8):
+    if os.path.isfile(data_dir):
+        data_dir = os.path.dirname(data_dir)
     meta_path = os.path.join(data_dir, "dataset_meta.json")
+    if not os.path.exists(meta_path):
+        return 0.0, 0.0, 0
     with open(meta_path, encoding="utf-8") as f:
         meta = json.load(f)
     seq_len = meta["seq_len"]
-    vi = np.fromfile(os.path.join(data_dir, "val_in.bin"), dtype=np.uint32).reshape(-1, seq_len)[:max_samples]
-    vt = np.fromfile(os.path.join(data_dir, "val_tgt.bin"), dtype=np.uint32).reshape(-1, seq_len)[:max_samples]
+    vi_p = os.path.join(data_dir, "val_in.bin")
+    vt_p = os.path.join(data_dir, "val_tgt.bin")
+    if not (os.path.exists(vi_p) and os.path.exists(vt_p)):
+        return 0.0, 0.0, 0
+    vi = np.fromfile(vi_p, dtype=np.uint32).reshape(-1, seq_len)[:max_samples]
+    vt = np.fromfile(vt_p, dtype=np.uint32).reshape(-1, seq_len)[:max_samples]
     tot_loss, tot_tok = 0.0, 0
     for i in range(len(vi)):
         valid_mask = (vt[i] != 0xFFFFFFFF)
@@ -138,8 +146,8 @@ def generate_all(model, tok, prompts, max_new_tokens=160):
 
 
 def run_eval_one(label, adapter_dir, data_dir, tok, val_prompts):
-    print(f"\n=== Evaluating [{label}] ===")
-    model = AutoModelForCausalLM.from_pretrained(MODEL_SNAP, torch_dtype=torch.bfloat16, local_files_only=True)
+    print(f"\n=== Evaluating [{label}] ===", flush=True)
+    model = AutoModelForCausalLM.from_pretrained(MODEL_SNAP, dtype=torch.bfloat16, local_files_only=True)
     model.eval()
     merged = 0
     if adapter_dir:
@@ -176,19 +184,26 @@ def main():
     data_dir = sys.argv[3] if len(sys.argv) > 3 else "data_qwen35_2048"
 
     tok = AutoTokenizer.from_pretrained(MODEL_SNAP, local_files_only=True)
+    if os.path.isfile(data_dir):
+        data_dir = os.path.dirname(data_dir)
     val_prompts = []
     vp = os.path.join(data_dir, "val_samples.json")
     if os.path.exists(vp):
         with open(vp, encoding="utf-8") as f:
             vs = json.load(f)
-        val_prompts = [x["user"] for x in vs[:2]]
+        val_prompts = [x["user"] for x in vs[:2] if isinstance(x, dict) and x.get("user")]
 
     results = {}
     results["base"] = run_eval_one("Base (Qwen3.5-4B-Base)", None, data_dir, tok, val_prompts)
-    if os.path.exists(os.path.join(lora_dir, "lora_manifest.json")):
-        results["lora"] = run_eval_one("Dense LoRA (32L)", lora_dir, data_dir, tok, val_prompts)
-    if os.path.exists(os.path.join(shft_dir, "lora_manifest.json")):
-        results["shft"] = run_eval_one("SHFT (Dynamic FMR+IRM+Top-k)", shft_dir, data_dir, tok, val_prompts)
+    same_dir = os.path.abspath(lora_dir) == os.path.abspath(shft_dir)
+    if same_dir:
+        if os.path.exists(os.path.join(shft_dir, "lora_manifest.json")):
+            results["trained"] = run_eval_one("SHFT チューニング済み", shft_dir, data_dir, tok, val_prompts)
+    else:
+        if os.path.exists(os.path.join(lora_dir, "lora_manifest.json")):
+            results["lora"] = run_eval_one("Dense LoRA (32L)", lora_dir, data_dir, tok, val_prompts)
+        if os.path.exists(os.path.join(shft_dir, "lora_manifest.json")):
+            results["shft"] = run_eval_one("SHFT (Dynamic FMR+IRM+Top-k)", shft_dir, data_dir, tok, val_prompts)
 
     with open("exp_capability_benchmark.json", "w", encoding="utf-8") as f:
         json.dump(results, f, ensure_ascii=False, indent=2)

@@ -454,6 +454,9 @@ fn spawn_streaming_process(
                         text: line.clone(),
                     },
                 );
+                if line.contains("Exported trained LoRA adapters") {
+                    let _ = app.emit("shft-exported", true);
+                }
 
                 if let Some(c) = re_step.captures(&line) {
                     let _ = app.emit(
@@ -641,6 +644,35 @@ async fn start_training(
         resolved_data_dir = prep_out.0;
     }
 
+    // Read dataset_meta.json if present to prevent 0-step silent exits when samples < batch * accum
+    let mut eff_accum = cfg.grad_accum.max(1);
+    let mut eff_train_samples = cfg.train_samples;
+    let meta_path = PathBuf::from(&resolved_data_dir).join("dataset_meta.json");
+    if let Ok(raw) = fs::read_to_string(&meta_path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(nt) = v.get("num_train").and_then(|x| x.as_u64()) {
+                let avail = nt as u32;
+                if avail > 0 && eff_train_samples > avail {
+                    eff_train_samples = avail;
+                }
+                let max_accum = (eff_train_samples / cfg.batch_size.max(1)).max(1);
+                if eff_accum > max_accum {
+                    let _ = app.emit(
+                        "shft-log",
+                        LogEvent {
+                            level: "warn".into(),
+                            text: format!(
+                                "学習件数 ({}) に合わせて勾配累積を {} → {} に自動調整しました",
+                                eff_train_samples, eff_accum, max_accum
+                            ),
+                        },
+                    );
+                    eff_accum = max_accum;
+                }
+            }
+        }
+    }
+
     let mut args = vec![
         "qwen35-train".to_string(),
         "--seq".into(),
@@ -648,11 +680,11 @@ async fn start_training(
         "--batch".into(),
         cfg.batch_size.to_string(),
         "--accum".into(),
-        cfg.grad_accum.to_string(),
+        eff_accum.to_string(),
         "--epochs".into(),
         cfg.epochs.to_string(),
         "--train-samples".into(),
-        cfg.train_samples.to_string(),
+        eff_train_samples.to_string(),
         "--val-samples".into(),
         cfg.val_samples.to_string(),
         "--lr".into(),
@@ -921,11 +953,25 @@ fn run_benchmark_script_blocking(out_dir: String, data_dir: String) -> Result<se
     if !script.exists() {
         return Err("scripts/bench_compare.py が見つかりません".into());
     }
+    // Prefer <out_dir>/prepared_data if it exists (created when user picked a .json/.jsonl dataset)
+    let prep_dir = PathBuf::from(out_dir.trim()).join("prepared_data");
+    let resolved_data = if prep_dir.join("dataset_meta.json").exists() {
+        prep_dir.to_string_lossy().replace('\\', "/")
+    } else {
+        let dp = PathBuf::from(data_dir.trim());
+        if dp.is_file() {
+            dp.parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or(data_dir)
+        } else {
+            data_dir
+        }
+    };
     let out = new_bg_command("python")
         .arg(script)
         .arg(&out_dir)
         .arg(&out_dir)
-        .arg(&data_dir)
+        .arg(&resolved_data)
         .current_dir(&root)
         .output()
         .map_err(|e| format!("ベンチマーク実行に失敗: {}", e))?;
