@@ -583,10 +583,19 @@ async fn start_training(
     let model_path = PathBuf::from(cfg.model_dir.trim());
     if model_path.is_file() && cfg.model_dir.to_lowercase().ends_with(".gguf") {
         return Err(
-            "現在の qwen35-train エンジンは Safetensors フォルダ形式にのみ対応しています。「フォルダ」ボタンから Qwen3.5-4B-Base の Safetensors フォルダを選択してください。"
+            "現在の qwen35-train エンジンは Safetensors 形式にのみ対応しています。「Safetensors」または「フォルダ」ボタンからモデルを選択してください。"
                 .into(),
         );
     }
+    // If a .safetensors shard file is selected, use its parent directory so multi-shard models and tokenizer load cleanly.
+    let resolved_model_dir = if model_path.is_file() && cfg.model_dir.to_lowercase().ends_with(".safetensors") {
+        model_path
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| cfg.model_dir.clone())
+    } else {
+        cfg.model_dir.clone()
+    };
 
     let data_path = PathBuf::from(cfg.data_dir.trim());
     let mut resolved_data_dir = cfg.data_dir.clone();
@@ -611,7 +620,7 @@ async fn start_training(
             },
         );
         let src_data = cfg.data_dir.clone();
-        let model_dir_c = cfg.model_dir.clone();
+        let model_dir_c = resolved_model_dir.clone();
         let seq_s = cfg.seq_len.to_string();
         let tr_s = cfg.train_samples.to_string();
         let va_s = cfg.val_samples.to_string();
@@ -706,9 +715,9 @@ async fn start_training(
         "--out".into(),
         cfg.out_dir,
     ];
-    if !cfg.model_dir.trim().is_empty() {
+    if !resolved_model_dir.trim().is_empty() {
         args.push("--model".into());
-        args.push(cfg.model_dir);
+        args.push(resolved_model_dir);
     }
     if !cfg.use_fmr_2stage {
         args.push("--no-freeze".into());

@@ -292,10 +292,10 @@ export default function App() {
 
   const pickModel = async () => {
     const sel = await open({
-      title: "モデルファイル (.gguf) を選択",
+      title: "モデルファイル (.safetensors) を選択",
       multiple: false,
       directory: false,
-      filters: [{ name: "GGUF モデル", extensions: ["gguf"] }],
+      filters: [{ name: "Safetensors モデル", extensions: ["safetensors"] }],
     });
     if (typeof sel === "string") setModelPath(sel);
   };
@@ -505,17 +505,17 @@ export default function App() {
                     </div>
 
                     <div className="field">
-                      <label>モデルパス (.gguf / Safetensorsフォルダ)</label>
+                      <label>モデルパス (Safetensors ファイル / フォルダ)</label>
                       <div className="input-row">
                         <input
                           type="text"
                           className="mono-input"
                           value={modelPath}
                           onChange={(e) => setModelPath(e.target.value)}
-                          placeholder="C:/models/model.gguf または Safetensorsフォルダ"
+                          placeholder="C:/models/model.safetensors または Safetensorsフォルダ"
                         />
                         <button className="btn" onClick={pickModel}>
-                          <FolderOpen size={14} /> .gguf
+                          <FolderOpen size={14} /> Safetensors
                         </button>
                         <button className="btn" onClick={pickModelDir}>
                           <FolderOpen size={14} /> フォルダ
