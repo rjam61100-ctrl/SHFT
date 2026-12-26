@@ -1665,15 +1665,13 @@ bool Qwen35SHFTEngine::run_production_training() {
                   << step_sec << "," << tps << "," << vram_mib << "," << stage_str << "\n";
             log_f.flush();
 
-            if ((s % 4u == 0u) || (s + 1u == steps_per_epoch)) {
-                std::cout << "  [E" << (epoch + 1) << " Step " << std::setw(2) << (s + 1) << "/" << steps_per_epoch
-                          << " " << stage_str << "] loss=" << std::fixed << std::setprecision(4) << step_loss
-                          << " gnorm=" << std::setprecision(3) << gnorm
-                          << (has_nan ? " [NAN-SKIP]" : "")
-                          << " time=" << std::setprecision(2) << step_sec << "s"
-                          << " (" << std::setprecision(1) << tps << " tok/s)"
-                          << " VRAM=" << std::setprecision(0) << vram_mib << " MiB\n";
-            }
+            std::cout << "  [E" << (epoch + 1) << " Step " << std::setw(2) << (s + 1) << "/" << steps_per_epoch
+                      << " " << stage_str << "] loss=" << std::fixed << std::setprecision(4) << step_loss
+                      << " gnorm=" << std::setprecision(3) << gnorm
+                      << (has_nan ? " [NAN-SKIP]" : "")
+                      << " time=" << std::setprecision(2) << step_sec << "s"
+                      << " (" << std::setprecision(1) << tps << " tok/s)"
+                      << " VRAM=" << std::setprecision(0) << vram_mib << " MiB\n" << std::flush;
         }
 
         double ep_tps = static_cast<double>(steps_per_epoch * K * T_) / ep_sec;

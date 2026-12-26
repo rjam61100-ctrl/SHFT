@@ -98,14 +98,32 @@ export interface LocalModelInfo {
   missing_shards: string[];
 }
 
+export interface BenchmarkGeneration {
+  prompt: string;
+  response: string;
+  tokens: number;
+  stopped_clean: boolean;
+}
+
 export interface BenchmarkModelSummary {
   label: string;
+  merged_adapters?: number;
   hf_val_loss: number;
   hf_val_ppl: number;
+  val_tokens?: number;
+  top1_acc_pct?: number;
+  top5_acc_pct?: number;
+  knowledge_correct?: number;
+  knowledge_total?: number;
+  knowledge_acc_pct?: number;
+  reasoning_correct?: number;
+  reasoning_total?: number;
+  reasoning_acc_pct?: number;
   mc_correct: number;
   mc_total: number;
   mc_acc_pct: number;
   clean_stop_count: number;
   total_prompts: number;
   avg_gen_tokens: number;
+  generations?: BenchmarkGeneration[];
 }

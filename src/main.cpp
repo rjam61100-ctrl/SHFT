@@ -102,6 +102,10 @@ void print_epoch_summary(const std::string& label, const std::vector<StepMetrics
 } // namespace
 
 int main(int argc, char** argv) {
+    // Ensure real-time unbuffered output when piped to FT Studio / log viewers
+    std::cout << std::unitbuf;
+    std::cerr << std::unitbuf;
+
     if (argc < 2) {
         print_usage();
         return 0;

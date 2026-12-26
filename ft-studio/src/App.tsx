@@ -860,23 +860,84 @@ export default function App() {
                     )}
 
                     {completionStage === "bench_done" && (
-                      <div className="stack" style={{ gap: 12 }}>
+                      <div className="stack" style={{ gap: 14 }}>
                         {benchError ? (
                           <div className="alert alert-err">{benchError}</div>
                         ) : (
                           benchResults && (
-                            <div className="kpi-grid-2">
-                              {Object.entries(benchResults).map(([key, r]) => (
-                                <div key={key} className="kpi-box">
-                                  <div className="kpi-label">{r.label}</div>
-                                  <div className="kpi-value">PPL {r.hf_val_ppl.toFixed(2)}</div>
-                                  <div className="kpi-sub">
-                                    知識正答率: {r.mc_correct}/{r.mc_total} ({r.mc_acc_pct.toFixed(1)}%) / 正常停止:{" "}
-                                    {r.clean_stop_count}/{r.total_prompts}
+                            <>
+                              <div className="kpi-grid-2">
+                                {Object.entries(benchResults).map(([key, r]) => (
+                                  <div key={key} className="kpi-box">
+                                    <div className="kpi-label" style={{ marginBottom: 8 }}>{r.label}</div>
+                                    <div className="kv-list">
+                                      <div className="kv-row">
+                                        <span className="kv-k">Val Loss / PPL</span>
+                                        <span className="kv-v">
+                                          {r.hf_val_loss.toFixed(4)} / {r.hf_val_ppl.toFixed(2)}
+                                        </span>
+                                      </div>
+                                      {r.top1_acc_pct !== undefined && (
+                                        <div className="kv-row">
+                                          <span className="kv-k">次トークン Top-1 / Top-5</span>
+                                          <span className="kv-v">
+                                            {r.top1_acc_pct.toFixed(1)}% / {(r.top5_acc_pct ?? 0).toFixed(1)}%
+                                          </span>
+                                        </div>
+                                      )}
+                                      {r.knowledge_total !== undefined && (
+                                        <div className="kv-row">
+                                          <span className="kv-k">知識 QA</span>
+                                          <span className="kv-v">
+                                            {r.knowledge_correct}/{r.knowledge_total} ({(r.knowledge_acc_pct ?? 0).toFixed(0)}%)
+                                          </span>
+                                        </div>
+                                      )}
+                                      {r.reasoning_total !== undefined && (
+                                        <div className="kv-row">
+                                          <span className="kv-k">推論・数学 QA</span>
+                                          <span className="kv-v">
+                                            {r.reasoning_correct}/{r.reasoning_total} ({(r.reasoning_acc_pct ?? 0).toFixed(0)}%)
+                                          </span>
+                                        </div>
+                                      )}
+                                      <div className="kv-row">
+                                        <span className="kv-k">総合 4択正答率</span>
+                                        <span className="kv-v">
+                                          {r.mc_correct}/{r.mc_total} ({r.mc_acc_pct.toFixed(1)}%)
+                                        </span>
+                                      </div>
+                                      <div className="kv-row">
+                                        <span className="kv-k">正常停止率</span>
+                                        <span className="kv-v">
+                                          {r.clean_stop_count}/{r.total_prompts}
+                                        </span>
+                                      </div>
+                                    </div>
                                   </div>
+                                ))}
+                              </div>
+                              {benchResults.trained?.generations && benchResults.trained.generations.length > 0 && (
+                                <div className="stack" style={{ gap: 8 }}>
+                                  <div className="kpi-label">応答生成サンプル比較</div>
+                                  {benchResults.trained.generations.map((g, idx) => (
+                                    <div key={idx} className="kpi-box" style={{ background: "#ffffff" }}>
+                                      <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 4 }}>
+                                        Q: {g.prompt}
+                                      </div>
+                                      {benchResults.base?.generations?.[idx] && (
+                                        <div style={{ fontSize: 12, color: "#6b7280", marginBottom: 4 }}>
+                                          [学習前] {benchResults.base.generations[idx].response}
+                                        </div>
+                                      )}
+                                      <div style={{ fontSize: 12, color: "#0a0b0d" }}>
+                                        [学習後] {g.response}
+                                      </div>
+                                    </div>
+                                  ))}
                                 </div>
-                              ))}
-                            </div>
+                              )}
+                            </>
                           )
                         )}
                         <div>
