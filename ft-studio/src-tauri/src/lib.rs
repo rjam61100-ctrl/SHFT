@@ -185,19 +185,36 @@ fn find_repo_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+fn find_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
 fn find_shft_binary(root: &Path) -> (String, bool) {
     let exe_name = if cfg!(windows) { "shft.exe" } else { "shft" };
-    let candidates = [
-        root.join("build").join(exe_name),
-        root.join("build").join("Release").join(exe_name),
-        root.join(exe_name),
-    ];
+    let mut candidates = Vec::new();
+    if let Some(exe_dir) = find_exe_dir() {
+        candidates.push(exe_dir.join("resources").join(exe_name));
+        candidates.push(exe_dir.join(exe_name));
+    }
+    candidates.push(root.join("build").join(exe_name));
+    candidates.push(root.join("build").join("Release").join(exe_name));
+    candidates.push(root.join(exe_name));
     for c in candidates {
         if c.exists() {
             return (c.to_string_lossy().replace('\\', "/"), true);
         }
     }
     (root.join("build").join(exe_name).to_string_lossy().replace('\\', "/"), false)
+}
+
+fn find_script(name: &str, root: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(exe_dir) = find_exe_dir() {
+        candidates.push(exe_dir.join("resources").join("scripts").join(name));
+        candidates.push(exe_dir.join("scripts").join(name));
+    }
+    candidates.push(root.join("scripts").join(name));
+    candidates.into_iter().find(|c| c.exists())
 }
 
 fn find_default_hf_model() -> String {
@@ -768,11 +785,11 @@ async fn start_training(
     // If user selected a .json / .jsonl file, auto-tokenize into <out_dir>/prepared_data first!
     if data_path.is_file() {
         let root = find_repo_root();
-        let script = root.join("scripts").join("prepare_dataset_any.py");
-        if !script.exists() {
-            return Err("scripts/prepare_dataset_any.py が見つかりません".into());
-        }
+        let script = find_script("prepare_dataset_any.py", &root)
+            .ok_or_else(|| "scripts/prepare_dataset_any.py が見つかりません".to_string())?;
         let prep_dir = PathBuf::from(cfg.out_dir.trim()).join("prepared_data");
+        let work_dir = PathBuf::from(cfg.out_dir.trim());
+        let _ = fs::create_dir_all(&work_dir);
         let prep_dir_str = prep_dir.to_string_lossy().replace('\\', "/");
         let _ = app.emit(
             "shft-log",
@@ -798,7 +815,7 @@ async fn start_training(
                 .arg(&seq_s)
                 .arg(&tr_s)
                 .arg(&va_s)
-                .current_dir(&root)
+                .current_dir(&work_dir)
                 .output()
                 .map_err(|e| format!("トークナイザー起動失敗: {}", e))
                 .and_then(|out| {
@@ -1131,10 +1148,8 @@ async fn run_benchmark_script(out_dir: String, data_dir: String) -> Result<serde
 
 fn run_benchmark_script_blocking(out_dir: String, data_dir: String) -> Result<serde_json::Value, String> {
     let root = find_repo_root();
-    let script = root.join("scripts").join("bench_compare.py");
-    if !script.exists() {
-        return Err("scripts/bench_compare.py が見つかりません".into());
-    }
+    let script = find_script("bench_compare.py", &root)
+        .ok_or_else(|| "scripts/bench_compare.py が見つかりません".to_string())?;
     // Prefer <out_dir>/prepared_data if it exists (created when user picked a .json/.jsonl dataset)
     let prep_dir = PathBuf::from(out_dir.trim()).join("prepared_data");
     let resolved_data = if prep_dir.join("dataset_meta.json").exists() {
@@ -1149,12 +1164,14 @@ fn run_benchmark_script_blocking(out_dir: String, data_dir: String) -> Result<se
             data_dir
         }
     };
+    let work_dir = PathBuf::from(out_dir.trim());
+    let _ = fs::create_dir_all(&work_dir);
     let out = new_bg_command("python")
         .arg(script)
         .arg(&out_dir)
         .arg(&out_dir)
         .arg(&resolved_data)
-        .current_dir(&root)
+        .current_dir(&work_dir)
         .output()
         .map_err(|e| format!("ベンチマーク実行に失敗: {}", e))?;
     if !out.status.success() {
@@ -1163,7 +1180,11 @@ fn run_benchmark_script_blocking(out_dir: String, data_dir: String) -> Result<se
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    let json_path = root.join("exp_capability_benchmark.json");
+    let json_path = if work_dir.join("exp_capability_benchmark.json").exists() {
+        work_dir.join("exp_capability_benchmark.json")
+    } else {
+        root.join("exp_capability_benchmark.json")
+    };
     let raw = fs::read_to_string(&json_path)
         .map_err(|e| format!("ベンチマーク結果の読み込みに失敗: {}", e))?;
     serde_json::from_str(&raw).map_err(|e| format!("JSON解析エラー: {}", e))
@@ -1181,10 +1202,8 @@ async fn export_adapter_package(
             return Err(format!("出力先フォルダが存在しません: {}", project_dir));
         }
         let root = find_repo_root();
-        let script = root.join("scripts").join("export_model.py");
-        if !script.exists() {
-            return Err("scripts/export_model.py が見つかりません".into());
-        }
+        let script = find_script("export_model.py", &root)
+            .ok_or_else(|| "scripts/export_model.py が見つかりません".to_string())?;
         let out = new_bg_command("python")
             .arg(script)
             .arg("--source")
@@ -1193,7 +1212,7 @@ async fn export_adapter_package(
             .arg(&format)
             .arg("--quant")
             .arg(&quant)
-            .current_dir(&root)
+            .current_dir(&dir)
             .output()
             .map_err(|e| format!("エクスポート起動失敗: {}", e))?;
 

@@ -13,6 +13,7 @@ ft-studio/node_modules/
 ft-studio/dist/
 ft-studio/src-tauri/target/
 ft-studio/src-tauri/gen/
+ft-studio/src-tauri/resources/
 
 # Models, datasets, training outputs & verification dumps
 Model/

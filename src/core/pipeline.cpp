@@ -74,7 +74,29 @@ const ComputePipeline& PipelineManager::create_pipeline(
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
 
-    std::string full_path = shader_dir_ + "/" + spv_filename;
+    std::filesystem::path resolved = u8_to_path(shader_dir_) / u8_to_path(spv_filename);
+    if (!std::filesystem::exists(resolved)) {
+        std::vector<std::filesystem::path> fallbacks;
+#ifdef _WIN32
+        wchar_t exe_buf[MAX_PATH * 4];
+        DWORD len = GetModuleFileNameW(nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));
+        if (len > 0 && len < std::size(exe_buf)) {
+            std::filesystem::path exe_dir = std::filesystem::path(exe_buf, exe_buf + len).parent_path();
+            fallbacks.push_back(exe_dir / L"shaders" / u8_to_path(spv_filename));
+            fallbacks.push_back(exe_dir.parent_path() / L"shaders" / u8_to_path(spv_filename));
+            fallbacks.push_back(exe_dir / u8_to_path(spv_filename));
+        }
+#endif
+        fallbacks.push_back(std::filesystem::current_path() / "shaders" / u8_to_path(spv_filename));
+        for (const auto& fb : fallbacks) {
+            std::error_code ec;
+            if (std::filesystem::exists(fb, ec) && !ec) {
+                resolved = fb;
+                break;
+            }
+        }
+    }
+    std::string full_path = resolved.string();
     auto code = load_spv(full_path);
 
     VkShaderModuleCreateInfo sm_ci{};
