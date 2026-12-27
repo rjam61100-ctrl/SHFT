@@ -666,7 +666,9 @@ fn inspect_safetensors_dir(dir: &Path, display_name: Option<String>) -> Option<L
     }
     missing.sort();
 
-    let has_tokenizer = dir.join("tokenizer_config.json").exists() || dir.join("tokenizer.json").exists();
+    let has_tokenizer = dir.join("tokenizer.json").exists()
+        || dir.join("tokenizer_config.json").exists()
+        || dir.join("tokenizer.model").exists();
     let name = display_name.unwrap_or_else(|| {
         dir.file_name()
             .and_then(|s| s.to_str())
@@ -689,11 +691,24 @@ fn inspect_safetensors_dir(dir: &Path, display_name: Option<String>) -> Option<L
 async fn scan_local_models() -> Vec<LocalModelInfo> {
     tauri::async_runtime::spawn_blocking(|| {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push_if_valid = |dir: &Path, label: Option<String>| {
+            if let Some(info) = inspect_safetensors_dir(dir, label) {
+                if info.complete && info.has_tokenizer {
+                    let key = info.path.to_lowercase();
+                    if seen.insert(key) {
+                        out.push(info);
+                    }
+                }
+            }
+        };
+
         let home = std::env::var("USERPROFILE")
             .or_else(|_| std::env::var("HOME"))
             .unwrap_or_default();
         if !home.is_empty() {
-            let hub = PathBuf::from(&home).join(".cache/huggingface/hub");
+            let home_path = PathBuf::from(&home);
+            let hub = home_path.join(".cache/huggingface/hub");
             if let Ok(entries) = fs::read_dir(&hub) {
                 for e in entries.flatten() {
                     let fname = e.file_name().to_string_lossy().to_string();
@@ -703,19 +718,40 @@ async fn scan_local_models() -> Vec<LocalModelInfo> {
                     let snaps = e.path().join("snapshots");
                     if let Ok(s_entries) = fs::read_dir(&snaps) {
                         for se in s_entries.flatten() {
-                            if let Some(info) = inspect_safetensors_dir(
+                            push_if_valid(
                                 &se.path(),
                                 Some(fname.trim_start_matches("models--").replace("--", "/")),
-                            ) {
-                                if info.complete {
-                                    out.push(info);
-                                }
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Also scan common local folders (~/Downloads/* and ~/Models/*)
+            for sub in ["Downloads", "Models"] {
+                let base = home_path.join(sub);
+                if base.is_dir() {
+                    push_if_valid(&base, None);
+                    if let Ok(entries) = fs::read_dir(&base) {
+                        for e in entries.flatten() {
+                            let p = e.path();
+                            if p.is_dir() {
+                                push_if_valid(&p, None);
                             }
                         }
                     }
                 }
             }
         }
+
+        // Scan ./Model and ../Model relative to cwd / executable
+        if let Ok(cwd) = std::env::current_dir() {
+            push_if_valid(&cwd.join("Model"), None);
+            if let Some(parent) = cwd.parent() {
+                push_if_valid(&parent.join("Model"), None);
+            }
+        }
+
         out.sort_by(|a, b| {
             let aq = a.name.to_lowercase().contains("qwen3.5-4b-base");
             let bq = b.name.to_lowercase().contains("qwen3.5-4b-base");
@@ -751,6 +787,12 @@ fn validate_model_path(path: String) -> Result<LocalModelInfo, String> {
         return Err(format!(
             "分割モデルが不完全です。不足ファイル: {}",
             info.missing_shards.join(", ")
+        ));
+    }
+    if !info.has_tokenizer {
+        return Err(format!(
+            "トークナイザーファイルが不足しています（tokenizer.json / tokenizer_config.json を配置してください）: {}",
+            dir.to_string_lossy()
         ));
     }
     Ok(info)

@@ -550,22 +550,24 @@ export default function App() {
 
                     <div className="field">
                       <label>モデルパス (Safetensors ファイル / フォルダ)</label>
-                      {localModels.length > 0 && (
-                        <select
-                          value={localModels.some((m) => m.path === modelPath) ? modelPath : ""}
-                          onChange={(e) => {
-                            if (e.target.value) setModelPath(e.target.value);
-                          }}
-                          style={{ marginBottom: 6 }}
-                        >
-                          <option value="">検出済みの完全なモデルから選択…</option>
-                          {localModels.map((m) => (
-                            <option key={m.path} value={m.path}>
-                              {m.name} ({m.shards}シャード / {m.size_gb.toFixed(1)} GiB)
-                            </option>
-                          ))}
-                        </select>
-                      )}
+                      <select
+                        value={localModels.some((m) => m.path === modelPath) ? modelPath : ""}
+                        onChange={(e) => {
+                          if (e.target.value) setModelPath(e.target.value);
+                        }}
+                        style={{ marginBottom: 6 }}
+                      >
+                        <option value="">
+                          {localModels.length > 0
+                            ? "検出済みの完全なモデルから選択…"
+                            : "自動検出された完全なモデルはありません（下で指定してください）"}
+                        </option>
+                        {localModels.map((m) => (
+                          <option key={m.path} value={m.path}>
+                            {m.name} ({m.shards}シャード / {m.size_gb.toFixed(1)} GiB)
+                          </option>
+                        ))}
+                      </select>
                       <div className="input-row">
                         <input
                           type="text"

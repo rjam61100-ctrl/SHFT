@@ -110,6 +110,15 @@ def main():
         )
         sys.exit(1)
 
+    tok_files = ("tokenizer.json", "tokenizer_config.json", "tokenizer.model")
+    if not any(os.path.isfile(os.path.join(tok_dir, tf)) for tf in tok_files):
+        print(
+            f"ERROR: トークナイザーファイルが見つかりません: {tok_dir}\n"
+            "モデルフォルダに tokenizer.json / tokenizer_config.json / config.json を配置してください。",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     print(f"Loading tokenizer from {tok_dir} ...", flush=True)
     tok = AutoTokenizer.from_pretrained(tok_dir, local_files_only=True)
     eos_id = tok.eos_token_id if tok.eos_token_id is not None else 248044

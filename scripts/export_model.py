@@ -104,13 +104,29 @@ def export_merged_safetensors(source_dir, export_dir):
     return out_dir
 
 
-def find_base_gguf(explicit_path, source_dir):
+def find_base_gguf(explicit_path, source_dir, model_dir=""):
     if explicit_path and os.path.isfile(explicit_path):
         return explicit_path
     candidates = [
         os.path.join(source_dir, "base.gguf"),
         os.path.expanduser(r"~\Downloads\Qwen3.5-4B-BF16.gguf"),
     ]
+    if model_dir and os.path.isdir(model_dir):
+        try:
+            for fn in sorted(os.listdir(model_dir)):
+                if fn.lower().endswith(".gguf"):
+                    candidates.append(os.path.join(model_dir, fn))
+        except OSError:
+            pass
+    dl_dir = os.path.expanduser(r"~\Downloads")
+    if os.path.isdir(dl_dir):
+        try:
+            for fn in sorted(os.listdir(dl_dir)):
+                low = fn.lower()
+                if low.endswith(".gguf") and ("qwen3.5" in low or "qwen3_5" in low) and "4b" in low:
+                    candidates.append(os.path.join(dl_dir, fn))
+        except OSError:
+            pass
     for c in candidates:
         if os.path.isfile(c):
             return c
@@ -182,14 +198,14 @@ def copy_gguf_metadata(reader, writer):
 def export_gguf(source_dir, export_dir, quant, base_gguf):
     from gguf import GGMLQuantizationType, GGUFReader, GGUFWriter
 
-    base_path = find_base_gguf(base_gguf, source_dir)
+    manifest, deltas = load_manifest_and_deltas(source_dir)
+    base_path = find_base_gguf(base_gguf, source_dir, manifest.get("model_dir", ""))
     if not base_path:
         raise FileNotFoundError(
             "ベース GGUF ファイル（例: Qwen3.5-4B-BF16.gguf）が見つかりません。"
-            "~/Downloads/Qwen3.5-4B-BF16.gguf を配置するか、--base-gguf で指定してください。"
+            "~/Downloads/Qwen3.5-4B-BF16.gguf を配置するか、--base-gguf で指定してください。\n"
+            "ベース GGUF がない場合は、エクスポート形式で「PEFT Safetensors」または「マージ済み Safetensors」を選択するとそのまま書き出せます。"
         )
-
-    manifest, deltas = load_manifest_and_deltas(source_dir)
     gguf_deltas = {}
     for (l, name), (scale, A, B) in deltas.items():
         if name in NAME_MAP_GGUF:
